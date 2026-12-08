@@ -324,6 +324,35 @@ test("performProtectedRename updates store atomically and hard-blocks user-locke
 		assert.equal(r3.sessionRenamed, true);
 		assert.equal(currentSessionLabel, "用户指定新名");
 		assert.equal(loadStore(storePath)[sessionId]?.locked, true);
+
+		// 4) Explicit userRequested: true on an auto-managed tab locks it immediately.
+		const r4 = await performProtectedRename(
+			{ windowLabel: "用户指定Tab", userRequested: true },
+			deps,
+		);
+		assert.equal(r4.ok, true);
+		assert.equal(r4.windowRenamed, true);
+		assert.equal(currentWindowLabel, "用户指定Tab");
+		assert.equal(loadStore(storePath)[windowId]?.locked, true);
+
+		// 5) Explicit lock: false with userRequested: true renames and unlocks.
+		const r5 = await performProtectedRename(
+			{ sessionLabel: "恢复自动管理", userRequested: true, lock: false },
+			deps,
+		);
+		assert.equal(r5.ok, true);
+		assert.equal(r5.sessionRenamed, true);
+		assert.equal(loadStore(storePath)[sessionId]?.locked, false);
+
+		// 6) Explicit userRequested: true with unchanged label still locks an auto-managed target.
+		const r6 = await performProtectedRename(
+			{ sessionLabel: "恢复自动管理", userRequested: true },
+			deps,
+		);
+		assert.equal(r6.ok, true);
+		assert.equal(r6.sessionRenamed, false);
+		assert.equal(loadStore(storePath)[sessionId]?.locked, true);
+		assert.match(r6.summary, /locked/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -378,6 +407,9 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 	assert.match(autoPrompt, /2 panes\/splits in this tab/);
 	assert.match(autoPrompt, /generalize/);
 	assert.match(autoPrompt, /rex_rename/);
+	assert.match(autoPrompt, /`PR检视`/);
+	assert.doesNotMatch(autoPrompt, /4-10 characters/);
+	assert.doesNotMatch(autoPrompt, /PR检视意见/);
 
 	const sessionLockedPrompt = buildNamingInstructions(
 		multiTabInspect,

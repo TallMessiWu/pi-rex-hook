@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- Lock `userRequested: true` renames by default (including when confirming an unchanged label) so natural-language rename requests are treated as user-locked, with an optional `lock` parameter on `rex_rename` to override explicitly.
+- Refined the Session & Tab naming prompt: removed the rigid `4-10 characters` Chinese length range in favor of concise-first naming (allowing longer labels when needed for clarity), discouraged transient execution/batch/dispatch filler words in session names, and tightened the generalization example from `PR检视意见` to `PR检视`.
+
 ## 0.2.1
 
 - Added automatic ownership tracking for newly created Rex sessions and tabs (`rex new`, `rex session new`, `rex window new`) in both `tool_result` (Pi `bash`/`codemode`) and `agent_end` (ACP / provider-native shell calls) so agent-spawned sessions/tabs with initial names are registered as `auto-managed` instead of `inspect-first`, without overwriting existing or user-locked entries.

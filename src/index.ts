@@ -78,6 +78,7 @@ export interface RexRenameParams {
 	sessionLabel?: string;
 	windowLabel?: string;
 	userRequested?: boolean;
+	lock?: boolean;
 }
 
 export interface RexRenameOutcome {
@@ -649,6 +650,7 @@ export async function performProtectedRename(
 	const nextSessionLabel = sanitizeLabel(params.sessionLabel);
 	const nextWindowLabel = sanitizeLabel(params.windowLabel);
 	const userRequested = Boolean(params.userRequested);
+	const explicitLock = typeof params.lock === "boolean" ? params.lock : undefined;
 
 	if (!nextSessionLabel && !nextWindowLabel) {
 		return {
@@ -691,33 +693,18 @@ export async function performProtectedRename(
 			messages.push(
 				`Skipped session rename: current session label \`${live.sessionLabel}\` is user-locked.`,
 			);
-		} else if (nextSessionLabel === live.sessionLabel) {
-			if (sessionMode !== "manual-locked") {
-				updateStoreEntry(
-					live.sessionId,
-					() => ({
-						kind: "session",
-						autoLabel: nextSessionLabel,
-						locked: false,
-						server,
-						updatedAt: now(),
-					}),
-					storePath,
-				);
-			}
-			messages.push(`Session label unchanged (\`${nextSessionLabel}\`).`);
 		} else {
-			const res = await deps.execRex(["session", "rename", live.sessionId, nextSessionLabel]);
-			if (res === null) {
-				anyFailed = true;
-				messages.push(`Failed to rename Rex session to \`${nextSessionLabel}\`.`);
-			} else {
-				sessionRenamed = true;
-				const stayLocked = sessionMode === "manual-locked";
+			// If user explicitly asked to rename, lock it by default unless caller explicitly set lock: false.
+			const shouldLock =
+				explicitLock !== undefined
+					? explicitLock
+					: userRequested || sessionMode === "manual-locked";
+
+			if (nextSessionLabel === live.sessionLabel) {
 				updateStoreEntry(
 					live.sessionId,
 					(prev) =>
-						stayLocked
+						shouldLock
 							? {
 									...prev,
 									kind: "session",
@@ -734,7 +721,40 @@ export async function performProtectedRename(
 								},
 					storePath,
 				);
-				messages.push(`Renamed Rex session to \`${nextSessionLabel}\`.`);
+				messages.push(
+					`Session label unchanged (\`${nextSessionLabel}\`${shouldLock ? ", locked" : ""}).`,
+				);
+			} else {
+				const res = await deps.execRex(["session", "rename", live.sessionId, nextSessionLabel]);
+				if (res === null) {
+					anyFailed = true;
+					messages.push(`Failed to rename Rex session to \`${nextSessionLabel}\`.`);
+				} else {
+					sessionRenamed = true;
+					updateStoreEntry(
+						live.sessionId,
+						(prev) =>
+							shouldLock
+								? {
+										...prev,
+										kind: "session",
+										locked: true,
+										server,
+										updatedAt: now(),
+									}
+								: {
+										kind: "session",
+										autoLabel: nextSessionLabel,
+										locked: false,
+										server,
+										updatedAt: now(),
+									},
+						storePath,
+					);
+					messages.push(
+						`Renamed Rex session to \`${nextSessionLabel}\`${shouldLock ? " (locked)" : ""}.`,
+					);
+				}
 			}
 		}
 	}
@@ -758,34 +778,17 @@ export async function performProtectedRename(
 			if (windowMode === "manual-locked" && !userRequested) {
 				windowSkippedLocked = true;
 				messages.push(`Skipped tab rename: current tab label \`${win.label}\` is user-locked.`);
-			} else if (nextWindowLabel === win.label) {
-				if (windowMode !== "manual-locked") {
-					updateStoreEntry(
-						win.windowId,
-						() => ({
-							kind: "window",
-							sessionId: live.sessionId,
-							autoLabel: nextWindowLabel,
-							locked: false,
-							server,
-							updatedAt: now(),
-						}),
-						storePath,
-					);
-				}
-				messages.push(`Tab label unchanged (\`${nextWindowLabel}\`).`);
 			} else {
-				const res = await deps.execRex(["window", "rename", win.windowId, nextWindowLabel]);
-				if (res === null) {
-					anyFailed = true;
-					messages.push(`Failed to rename Rex tab to \`${nextWindowLabel}\`.`);
-				} else {
-					windowRenamed = true;
-					const stayLocked = windowMode === "manual-locked";
+				const shouldLock =
+					explicitLock !== undefined
+						? explicitLock
+						: userRequested || windowMode === "manual-locked";
+
+				if (nextWindowLabel === win.label) {
 					updateStoreEntry(
 						win.windowId,
 						(prev) =>
-							stayLocked
+							shouldLock
 								? {
 										...prev,
 										kind: "window",
@@ -804,7 +807,40 @@ export async function performProtectedRename(
 									},
 						storePath,
 					);
-					messages.push(`Renamed Rex tab to \`${nextWindowLabel}\`.`);
+					messages.push(`Tab label unchanged (\`${nextWindowLabel}\`${shouldLock ? ", locked" : ""}).`);
+				} else {
+					const res = await deps.execRex(["window", "rename", win.windowId, nextWindowLabel]);
+					if (res === null) {
+						anyFailed = true;
+						messages.push(`Failed to rename Rex tab to \`${nextWindowLabel}\`.`);
+					} else {
+						windowRenamed = true;
+						updateStoreEntry(
+							win.windowId,
+							(prev) =>
+								shouldLock
+									? {
+											...prev,
+											kind: "window",
+											sessionId: live.sessionId,
+											locked: true,
+											server,
+											updatedAt: now(),
+										}
+									: {
+											kind: "window",
+											sessionId: live.sessionId,
+											autoLabel: nextWindowLabel,
+											locked: false,
+											server,
+											updatedAt: now(),
+										},
+							storePath,
+						);
+						messages.push(
+							`Renamed Rex tab to \`${nextWindowLabel}\`${shouldLock ? " (locked)" : ""}.`,
+						);
+					}
 				}
 			}
 		}
@@ -881,6 +917,7 @@ export function buildNamingInstructions(
 
 	lines.push(
 		"- Always prefer calling the `rex_rename` tool (pass `sessionLabel`, `windowLabel`, or both in one call) instead of running `rex session rename` / `rex window rename` in shell, before loading `/skill:rex`.",
+		"- If the user explicitly asks in natural language to rename the session or tab, call `rex_rename` with `userRequested: true` (this overrides locks and locks the user's chosen name by default unless `lock: false` is specified).",
 	);
 
 	if (sessionMode === "manual-locked") {
@@ -917,12 +954,12 @@ export function buildNamingInstructions(
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): in a single-tab session, match the task (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视意见` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视意见`) — do NOT overwrite it with only the new tab's narrow ID.",
+			"- Session naming (`sessionLabel`): capture the core, stable topic of the session (e.g. `PR检视`), not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`). In a single-tab session, match the topic (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视`) — do NOT overwrite it with only the new tab's narrow ID.",
 		);
 	}
 
 	lines.push(
-		"- Language & style: match the user's language. For Chinese conversations, use a concise Chinese label (4-10 characters, e.g. `排查PDF乱码`, `PR检视意见`, `PR44363检视`); for English conversations, use 2-4 concise lowercase words joined by hyphens (e.g. `fix-login-redirect`, `pr-review`). No quotes or trailing punctuation.",
+		"- Language & style: match the user's language. Prefer the shortest clear label without padding or filler words, while allowing longer labels when specific identifiers or qualifiers are genuinely needed for clarity. For Chinese conversations, use a concise Chinese/mixed topic phrase (e.g. `PR检视`, `排查PDF乱码`, `PR44363检视`); for English conversations, use concise lowercase words joined by hyphens, typically 2-4 words (e.g. `pr-review`, `fix-login-redirect`). No quotes or trailing punctuation.",
 		"- Keep any mention of the rename brief (or omit it). If renaming fails, continue the task.",
 	);
 
@@ -944,7 +981,12 @@ const rexRenameParameters = {
 		userRequested: {
 			type: "boolean",
 			description:
-				"Set true ONLY when the user explicitly asked to rename the session or tab.",
+				"Set true ONLY when the user explicitly asked to rename the session or tab. Defaults to locking the chosen label so auto-naming will not overwrite it.",
+		},
+		lock: {
+			type: "boolean",
+			description:
+				"Optional explicit lock state after renaming. Defaults to true when userRequested is true, otherwise preserves auto-managed state.",
 		},
 	},
 	additionalProperties: false,
