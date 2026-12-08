@@ -2,15 +2,20 @@
  * Rex Hook Extension for Pi
  *
  * Bridges Rex's `session-start` hook into Pi when running inside a Rex terminal
- * (`REX_BLOCK` is set), and tracks whether the current Rex session label was set
- * by the agent or manually by the user:
+ * (`REX_BLOCK` is set), and manages smart two-level naming (Session + Tab/Window):
  *
- * - Agent-named sessions can be automatically updated when the task changes.
- * - Manually renamed sessions (in Rex UI, CLI, or via `/rex-name` / `/rex-lock`)
- *   are locked and will not be overwritten automatically.
- * - Closed Rex sessions on the current server are automatically pruned from the
- *   local state file on `session_start`.
- * - Session labels follow the user's language (Chinese or English).
+ * - Provides a dedicated `rex_rename` tool so renames are tracked immediately and
+ *   reliably across all providers (including ACP/native-tool providers and parallel tabs),
+ *   with code-level protection against overwriting user-locked labels.
+ * - Agent-named sessions and tabs can be automatically updated when tasks pivot,
+ *   and automatically generalized when multiple tabs (or multiple splits in a tab)
+ *   work on sibling subtasks (e.g. `PR44363检视意见` + `PR 44364` -> `PR检视意见`).
+ * - Manually renamed sessions or tabs (in Rex UI, CLI, or via `/rex-name`,
+ *   `/rex-tab-name`, `/rex-lock`) are locked independently and never overwritten
+ *   automatically.
+ * - Closed Rex sessions and tabs on the current server are automatically pruned
+ *   from the local state file on `session_start`.
+ * - Labels follow the user's language (Chinese or English).
  */
 
 import { execFile } from "node:child_process";
@@ -25,21 +30,64 @@ const execFileAsync = promisify(execFile);
 const PRUNE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const EXEC_TIMEOUT_MS = 2000;
 
-export interface RexSessionRecord {
+export type RexTargetKind = "session" | "window";
+
+export interface RexLabelRecord {
+	kind?: RexTargetKind;
+	sessionId?: string;
 	autoLabel?: string;
 	locked?: boolean;
 	server?: string;
 	updatedAt: number;
 }
 
-export type RexLabelStore = Record<string, RexSessionRecord>;
+/** @deprecated Alias kept for backward compatibility */
+export type RexSessionRecord = RexLabelRecord;
+
+export type RexLabelStore = Record<string, RexLabelRecord>;
 
 export interface RexSessionInfo {
 	sessionId: string;
 	label: string;
 }
 
+export interface RexWindowInfo {
+	windowId: string;
+	label: string;
+	blockIds: string[];
+	blockCount: number;
+}
+
+export interface RexInspectState {
+	sessionId: string;
+	sessionLabel: string;
+	windows: RexWindowInfo[];
+	currentWindow: RexWindowInfo | null;
+}
+
 export type OwnershipMode = "auto-managed" | "inspect-first" | "manual-locked";
+
+export interface RexResolvedState {
+	baseContext: string;
+	inspect: RexInspectState;
+	sessionMode: OwnershipMode;
+	windowMode: OwnershipMode | null;
+}
+
+export interface RexRenameParams {
+	sessionLabel?: string;
+	windowLabel?: string;
+	userRequested?: boolean;
+}
+
+export interface RexRenameOutcome {
+	ok: boolean;
+	summary: string;
+	sessionRenamed: boolean;
+	sessionSkippedLocked: boolean;
+	windowRenamed: boolean;
+	windowSkippedLocked: boolean;
+}
 
 export function getStorePath(): string {
 	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
@@ -54,8 +102,12 @@ export function getCurrentServer(): string {
 	return process.env.REX_SERVER?.trim() || "local";
 }
 
+export function getCurrentBlockId(): string {
+	return process.env.REX_BLOCK?.trim() || "";
+}
+
 export function isInRex(): boolean {
-	return Boolean(process.env.REX_BLOCK?.trim());
+	return Boolean(getCurrentBlockId());
 }
 
 async function runRex(args: string[]): Promise<string | null> {
@@ -71,19 +123,98 @@ async function runRex(args: string[]): Promise<string | null> {
 	}
 }
 
-async function inspectRexSession(): Promise<RexSessionInfo | null> {
-	const out = await runRex(["session", "inspect", "--json"]);
-	if (!out) return null;
+export function sanitizeLabel(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	let cleaned = raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+	// Strip matching outer quotes/backticks models occasionally wrap labels in.
+	if (
+		cleaned.length >= 2 &&
+		((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+			(cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+			(cleaned.startsWith("`") && cleaned.endsWith("`")))
+	) {
+		cleaned = cleaned.slice(1, -1).trim();
+	}
+	return cleaned;
+}
+
+export function parseSessionInspect(
+	raw: string,
+	currentBlockId = getCurrentBlockId(),
+): RexInspectState | null {
 	try {
-		const data = JSON.parse(out) as { session_id?: unknown; label?: unknown };
+		const data = JSON.parse(raw) as {
+			session_id?: unknown;
+			label?: unknown;
+			active_window_id?: unknown;
+			windows?: unknown;
+		};
 		if (typeof data.session_id !== "string" || !data.session_id) return null;
+
+		const windows: RexWindowInfo[] = [];
+		if (Array.isArray(data.windows)) {
+			for (const w of data.windows) {
+				if (!w || typeof w !== "object") continue;
+				const win = w as {
+					window_id?: unknown;
+					label?: unknown;
+					layers?: unknown;
+				};
+				if (typeof win.window_id !== "string" || !win.window_id) continue;
+
+				const blockIds: string[] = [];
+				if (Array.isArray(win.layers)) {
+					for (const layer of win.layers) {
+						if (!layer || typeof layer !== "object") continue;
+						const blocks = (layer as { blocks?: unknown }).blocks;
+						if (!Array.isArray(blocks)) continue;
+						for (const block of blocks) {
+							if (
+								block &&
+								typeof block === "object" &&
+								typeof (block as { block_id?: unknown }).block_id === "string"
+							) {
+								blockIds.push((block as { block_id: string }).block_id);
+							}
+						}
+					}
+				}
+
+				windows.push({
+					windowId: win.window_id,
+					label: typeof win.label === "string" ? win.label.trim() : "",
+					blockIds,
+					blockCount: blockIds.length,
+				});
+			}
+		}
+
+		let currentWindow: RexWindowInfo | null = null;
+		if (currentBlockId) {
+			currentWindow = windows.find((w) => w.blockIds.includes(currentBlockId)) ?? null;
+		}
+		if (!currentWindow && typeof data.active_window_id === "string") {
+			currentWindow = windows.find((w) => w.windowId === data.active_window_id) ?? null;
+		}
+		if (!currentWindow && windows.length > 0) {
+			currentWindow = windows[0];
+		}
+
 		return {
 			sessionId: data.session_id,
-			label: typeof data.label === "string" ? data.label.trim() : "",
+			sessionLabel: typeof data.label === "string" ? data.label.trim() : "",
+			windows,
+			currentWindow,
 		};
 	} catch {
 		return null;
 	}
+}
+
+async function inspectRexState(): Promise<RexInspectState | null> {
+	const out = await runRex(["session", "inspect", "--json"]);
+	if (!out) return null;
+	return parseSessionInspect(out);
 }
 
 async function listLiveSessionIds(): Promise<Set<string> | null> {
@@ -125,6 +256,20 @@ export function isBuiltinPlaceholder(label: string): boolean {
 	return false;
 }
 
+export function isBuiltinWindowPlaceholder(label: string): boolean {
+	const trimmed = label.trim();
+	if (!trimmed) return true;
+	if (/^window(?:\s+[a-z0-9-]+)?$/i.test(trimmed)) return true;
+	if (/^tab(?:\s+[a-z0-9-]+)?$/i.test(trimmed)) return true;
+	if (/^untitled$/i.test(trimmed)) return true;
+	if (/^shell$/i.test(trimmed)) return true;
+	return false;
+}
+
+export function isPlaceholderForKind(label: string, kind: RexTargetKind): boolean {
+	return kind === "window" ? isBuiltinWindowPlaceholder(label) : isBuiltinPlaceholder(label);
+}
+
 export function loadStore(storePath = getStorePath()): RexLabelStore {
 	try {
 		const raw = readFileSync(storePath, "utf8");
@@ -146,7 +291,7 @@ export function saveStore(store: RexLabelStore, storePath = getStorePath()): voi
 			}
 		}
 		mkdirSync(path.dirname(storePath), { recursive: true });
-		const tmpPath = `${storePath}.${process.pid}.tmp`;
+		const tmpPath = `${storePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 		writeFileSync(tmpPath, `${JSON.stringify(pruned, null, 2)}\n`, "utf8");
 		renameSync(tmpPath, storePath);
 	} catch {
@@ -154,15 +299,26 @@ export function saveStore(store: RexLabelStore, storePath = getStorePath()): voi
 	}
 }
 
+function updateStoreEntry(
+	id: string,
+	updater: (prev: RexLabelRecord | undefined) => RexLabelRecord,
+	storePath = getStorePath(),
+): void {
+	const store = loadStore(storePath);
+	store[id] = updater(store[id]);
+	saveStore(store, storePath);
+}
+
 export function pruneStoreEntries(
 	store: RexLabelStore,
-	liveIds: Set<string>,
+	liveSessionIds: Set<string>,
 	currentSessionId: string,
 	currentServer: string,
 	now = Date.now(),
+	currentWindowIds?: Set<string>,
 ): { next: RexLabelStore; removed: number } {
 	// Safety check: only prune against live server list when our own session is confirmed present.
-	if (!liveIds.has(currentSessionId)) {
+	if (!liveSessionIds.has(currentSessionId)) {
 		return { next: { ...store }, removed: 0 };
 	}
 
@@ -173,7 +329,25 @@ export function pruneStoreEntries(
 	for (const [id, rec] of Object.entries(store)) {
 		const isExpired = !rec || typeof rec.updatedAt !== "number" || rec.updatedAt < cutoff;
 		const isSameServer = !rec?.server || rec.server === currentServer;
-		const isClosedOnServer = isSameServer && !liveIds.has(id);
+		const isWindow = rec?.kind === "window" || id.startsWith("window:");
+
+		let isClosedOnServer = false;
+		if (isSameServer) {
+			if (isWindow) {
+				if (rec?.sessionId && !liveSessionIds.has(rec.sessionId)) {
+					isClosedOnServer = true;
+				} else if (
+					rec?.sessionId === currentSessionId &&
+					currentWindowIds &&
+					!currentWindowIds.has(id)
+				) {
+					isClosedOnServer = true;
+				}
+			} else if (!liveSessionIds.has(id)) {
+				isClosedOnServer = true;
+			}
+		}
+
 		if (isExpired || isClosedOnServer) {
 			removed++;
 		} else {
@@ -184,18 +358,21 @@ export function pruneStoreEntries(
 	return { next, removed };
 }
 
-async function pruneClosedSessions(currentSessionId: string): Promise<void> {
+async function pruneClosedEntries(inspect: RexInspectState): Promise<void> {
 	const store = loadStore();
 	if (Object.keys(store).length === 0) return;
 
 	const liveIds = await listLiveSessionIds();
 	if (!liveIds) return;
 
+	const currentWindowIds = new Set(inspect.windows.map((w) => w.windowId));
 	const { next, removed } = pruneStoreEntries(
 		store,
 		liveIds,
-		currentSessionId,
+		inspect.sessionId,
 		getCurrentServer(),
+		Date.now(),
+		currentWindowIds,
 	);
 
 	if (removed > 0) {
@@ -203,25 +380,27 @@ async function pruneClosedSessions(currentSessionId: string): Promise<void> {
 	}
 }
 
-export function resolveOwnership(
-	info: RexSessionInfo,
+export function resolveTargetOwnership(
+	target: { id: string; label: string; kind: RexTargetKind; sessionId?: string },
 	storePath = getStorePath(),
 	currentServer = getCurrentServer(),
 ): OwnershipMode {
 	const store = loadStore(storePath);
-	const record = store[info.sessionId];
+	const record = store[target.id];
 
 	if (record?.locked) {
 		return "manual-locked";
 	}
 
 	if (record?.autoLabel) {
-		if (info.label === record.autoLabel || isBuiltinPlaceholder(info.label)) {
+		if (target.label === record.autoLabel || isPlaceholderForKind(target.label, target.kind)) {
 			return "auto-managed";
 		}
 		// Label changed externally from the last agent-written label -> user renamed it manually.
-		store[info.sessionId] = {
+		store[target.id] = {
 			...record,
+			kind: target.kind,
+			...(target.sessionId ? { sessionId: target.sessionId } : {}),
 			locked: true,
 			server: currentServer,
 			updatedAt: Date.now(),
@@ -230,56 +409,401 @@ export function resolveOwnership(
 		return "manual-locked";
 	}
 
-	if (isBuiltinPlaceholder(info.label)) {
+	if (isPlaceholderForKind(target.label, target.kind)) {
 		return "auto-managed";
 	}
 
 	return "inspect-first";
 }
 
-export function buildNamingInstructions(info: RexSessionInfo, mode: OwnershipMode): string {
-	const labelDisplay = info.label ? `\`${info.label}\`` : "(empty)";
-
-	const styleRule =
-		"Language & style: match the user's language. For Chinese conversations, use a concise Chinese label (4-10 characters, e.g. `排查PDF乱码`, `配置Rex插件`); for English conversations, use 2-4 concise lowercase words joined by hyphens (e.g. `fix-login-redirect`). No quotes or trailing punctuation.";
-
-	if (mode === "manual-locked") {
-		return [
-			"## Rex Session Naming Policy",
-			`Current Rex session label: ${labelDisplay} (user-named / locked).`,
-			"- Do NOT automatically rename this Rex session.",
-			"- Only run `rex session rename <label>` if the user explicitly asks to rename it.",
-		].join("\n");
-	}
-
-	if (mode === "auto-managed") {
-		return [
-			"## Rex Session Naming Policy",
-			`Current Rex session label: ${labelDisplay} (auto-managed by agent).`,
-			"- Name the Rex session as part of handling the first request that identifies the work, without waiting for the user to ask and before loading `/skill:rex`.",
-			"- Skip greetings or vague questions that don't yet identify a task.",
-			"- Update the label with `rex session rename <label>` if the workspace clearly pivots to a different task; keep the existing label while continuing the same task.",
-			`- ${styleRule}`,
-			"- Keep any mention of the rename brief (or omit it). If renaming fails, continue the task.",
-		].join("\n");
-	}
-
-	// inspect-first: unseen session with a non-empty label (could be Rex's random
-	// two-word generator like `floral-ember` OR a user-chosen project name).
-	return [
-		"## Rex Session Naming Policy",
-		`Current Rex session label: ${labelDisplay} (untracked — may be a Rex auto-generated random label like \`floral-ember\` or a user-chosen project name).`,
-		"- If the current label is a meaningless random/generic placeholder (e.g. unrelated two-word combinations like `floral-ember`, `Onboarding`, `default`), rename it on the first request that identifies the work using `rex session rename <label>`, without waiting for the user to ask.",
-		"- If the current label already looks like a meaningful project, repository, or user-chosen name (including any Chinese label or name matching the workspace/project), treat it as user-named and do NOT overwrite it automatically.",
-		`- ${styleRule}`,
-		"- Keep any mention of the rename brief (or omit it). If renaming fails, continue the task.",
-	].join("\n");
+export function resolveOwnership(
+	info: RexSessionInfo,
+	storePath = getStorePath(),
+	currentServer = getCurrentServer(),
+): OwnershipMode {
+	return resolveTargetOwnership(
+		{ id: info.sessionId, label: info.label, kind: "session" },
+		storePath,
+		currentServer,
+	);
 }
+
+export function extractRenameEvidenceFromMessages(messages: unknown[]): {
+	sessionRenamed: boolean;
+	windowRenamed: boolean;
+} {
+	let sessionRenamed = false;
+	let windowRenamed = false;
+
+	const scanText = (text: string) => {
+		if (!sessionRenamed && /\brex\b[^\n]*\bsession\s+rename\b/.test(text)) {
+			sessionRenamed = true;
+		}
+		if (!windowRenamed && /\brex\b[^\n]*\bwindow\s+rename\b/.test(text)) {
+			windowRenamed = true;
+		}
+	};
+
+	for (const msg of messages) {
+		if (!msg || typeof msg !== "object") continue;
+		const m = msg as { role?: unknown; content?: unknown };
+		if (m.role !== "assistant") continue;
+		if (typeof m.content === "string") {
+			scanText(m.content);
+			continue;
+		}
+		if (!Array.isArray(m.content)) continue;
+		for (const block of m.content) {
+			if (!block || typeof block !== "object") continue;
+			const b = block as {
+				type?: unknown;
+				text?: unknown;
+				thinking?: unknown;
+				arguments?: unknown;
+			};
+			if (typeof b.text === "string") scanText(b.text);
+			if (typeof b.thinking === "string") scanText(b.thinking);
+			if (b.arguments !== undefined) {
+				try {
+					scanText(typeof b.arguments === "string" ? b.arguments : JSON.stringify(b.arguments));
+				} catch {
+					// Ignore non-serializable arguments
+				}
+			}
+		}
+	}
+
+	return { sessionRenamed, windowRenamed };
+}
+
+export async function performProtectedRename(
+	params: RexRenameParams,
+	deps: {
+		inspect: () => Promise<RexInspectState | null>;
+		execRex: (args: string[]) => Promise<string | null>;
+		storePath?: string;
+		server?: string;
+		now?: () => number;
+	},
+): Promise<RexRenameOutcome> {
+	const storePath = deps.storePath ?? getStorePath();
+	const server = deps.server ?? getCurrentServer();
+	const now = deps.now ?? (() => Date.now());
+
+	const nextSessionLabel = sanitizeLabel(params.sessionLabel);
+	const nextWindowLabel = sanitizeLabel(params.windowLabel);
+	const userRequested = Boolean(params.userRequested);
+
+	if (!nextSessionLabel && !nextWindowLabel) {
+		return {
+			ok: false,
+			summary: "Provide at least one non-empty `sessionLabel` or `windowLabel`.",
+			sessionRenamed: false,
+			sessionSkippedLocked: false,
+			windowRenamed: false,
+			windowSkippedLocked: false,
+		};
+	}
+
+	const live = await deps.inspect();
+	if (!live) {
+		return {
+			ok: false,
+			summary: "Failed to inspect current Rex session.",
+			sessionRenamed: false,
+			sessionSkippedLocked: false,
+			windowRenamed: false,
+			windowSkippedLocked: false,
+		};
+	}
+
+	const messages: string[] = [];
+	let sessionRenamed = false;
+	let sessionSkippedLocked = false;
+	let windowRenamed = false;
+	let windowSkippedLocked = false;
+	let anyFailed = false;
+
+	if (nextSessionLabel) {
+		const sessionMode = resolveTargetOwnership(
+			{ id: live.sessionId, label: live.sessionLabel, kind: "session" },
+			storePath,
+			server,
+		);
+		if (sessionMode === "manual-locked" && !userRequested) {
+			sessionSkippedLocked = true;
+			messages.push(
+				`Skipped session rename: current session label \`${live.sessionLabel}\` is user-locked.`,
+			);
+		} else if (nextSessionLabel === live.sessionLabel) {
+			if (sessionMode !== "manual-locked") {
+				updateStoreEntry(
+					live.sessionId,
+					() => ({
+						kind: "session",
+						autoLabel: nextSessionLabel,
+						locked: false,
+						server,
+						updatedAt: now(),
+					}),
+					storePath,
+				);
+			}
+			messages.push(`Session label unchanged (\`${nextSessionLabel}\`).`);
+		} else {
+			const res = await deps.execRex(["session", "rename", live.sessionId, nextSessionLabel]);
+			if (res === null) {
+				anyFailed = true;
+				messages.push(`Failed to rename Rex session to \`${nextSessionLabel}\`.`);
+			} else {
+				sessionRenamed = true;
+				const stayLocked = sessionMode === "manual-locked";
+				updateStoreEntry(
+					live.sessionId,
+					(prev) =>
+						stayLocked
+							? {
+									...prev,
+									kind: "session",
+									locked: true,
+									server,
+									updatedAt: now(),
+								}
+							: {
+									kind: "session",
+									autoLabel: nextSessionLabel,
+									locked: false,
+									server,
+									updatedAt: now(),
+								},
+					storePath,
+				);
+				messages.push(`Renamed Rex session to \`${nextSessionLabel}\`.`);
+			}
+		}
+	}
+
+	if (nextWindowLabel) {
+		if (!live.currentWindow) {
+			anyFailed = true;
+			messages.push("Failed to rename Rex tab: current window could not be resolved.");
+		} else {
+			const win = live.currentWindow;
+			const windowMode = resolveTargetOwnership(
+				{
+					id: win.windowId,
+					label: win.label,
+					kind: "window",
+					sessionId: live.sessionId,
+				},
+				storePath,
+				server,
+			);
+			if (windowMode === "manual-locked" && !userRequested) {
+				windowSkippedLocked = true;
+				messages.push(`Skipped tab rename: current tab label \`${win.label}\` is user-locked.`);
+			} else if (nextWindowLabel === win.label) {
+				if (windowMode !== "manual-locked") {
+					updateStoreEntry(
+						win.windowId,
+						() => ({
+							kind: "window",
+							sessionId: live.sessionId,
+							autoLabel: nextWindowLabel,
+							locked: false,
+							server,
+							updatedAt: now(),
+						}),
+						storePath,
+					);
+				}
+				messages.push(`Tab label unchanged (\`${nextWindowLabel}\`).`);
+			} else {
+				const res = await deps.execRex(["window", "rename", win.windowId, nextWindowLabel]);
+				if (res === null) {
+					anyFailed = true;
+					messages.push(`Failed to rename Rex tab to \`${nextWindowLabel}\`.`);
+				} else {
+					windowRenamed = true;
+					const stayLocked = windowMode === "manual-locked";
+					updateStoreEntry(
+						win.windowId,
+						(prev) =>
+							stayLocked
+								? {
+										...prev,
+										kind: "window",
+										sessionId: live.sessionId,
+										locked: true,
+										server,
+										updatedAt: now(),
+									}
+								: {
+										kind: "window",
+										sessionId: live.sessionId,
+										autoLabel: nextWindowLabel,
+										locked: false,
+										server,
+										updatedAt: now(),
+									},
+						storePath,
+					);
+					messages.push(`Renamed Rex tab to \`${nextWindowLabel}\`.`);
+				}
+			}
+		}
+	}
+
+	return {
+		ok: !anyFailed,
+		summary: messages.join(" "),
+		sessionRenamed,
+		sessionSkippedLocked,
+		windowRenamed,
+		windowSkippedLocked,
+	};
+}
+
+function formatModeLabel(mode: OwnershipMode): string {
+	switch (mode) {
+		case "auto-managed":
+			return "auto-managed by agent";
+		case "manual-locked":
+			return "user-named / locked";
+		case "inspect-first":
+			return "untracked — may be a Rex auto-generated random label like `floral-ember` or a user-chosen name";
+	}
+}
+
+export function buildNamingInstructions(
+	inspect: RexInspectState,
+	sessionMode: OwnershipMode,
+	windowMode: OwnershipMode | null,
+): string {
+	const sessionDisplay = inspect.sessionLabel ? `\`${inspect.sessionLabel}\`` : "(empty)";
+	const currentWin = inspect.currentWindow;
+	const windowDisplay = currentWin?.label ? `\`${currentWin.label}\`` : "(empty)";
+
+	const otherWindows = currentWin
+		? inspect.windows.filter((w) => w.windowId !== currentWin.windowId)
+		: [];
+	const namedOtherTabs = otherWindows
+		.map((w) => w.label)
+		.filter((lbl) => lbl && !isBuiltinWindowPlaceholder(lbl));
+
+	const lines: string[] = ["## Rex Session & Tab Naming Policy"];
+
+	const sessionMetaParts: string[] = [formatModeLabel(sessionMode)];
+	if (inspect.windows.length > 1) {
+		sessionMetaParts.push(`${inspect.windows.length} tabs in session`);
+	}
+	lines.push(`Current Rex session label: ${sessionDisplay} (${sessionMetaParts.join("; ")}).`);
+
+	if (namedOtherTabs.length > 0) {
+		lines.push(
+			`Other named tabs in this Rex session: ${namedOtherTabs.map((t) => `\`${t}\``).join(", ")}.`,
+		);
+	}
+
+	if (currentWin && windowMode) {
+		const winMetaParts: string[] = [formatModeLabel(windowMode)];
+		if (currentWin.blockCount > 1) {
+			winMetaParts.push(`${currentWin.blockCount} panes/splits in this tab`);
+		}
+		lines.push(`Current Rex tab (window) label: ${windowDisplay} (${winMetaParts.join("; ")}).`);
+	}
+
+	const bothLocked =
+		sessionMode === "manual-locked" && (windowMode === null || windowMode === "manual-locked");
+	if (bothLocked) {
+		lines.push(
+			"- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them.",
+			"- Only call `rex_rename` with `userRequested: true` if the user explicitly asks to rename them.",
+		);
+		return lines.join("\n");
+	}
+
+	lines.push(
+		"- Always prefer calling the `rex_rename` tool (pass `sessionLabel`, `windowLabel`, or both in one call) instead of running `rex session rename` / `rex window rename` in shell, before loading `/skill:rex`.",
+	);
+
+	if (sessionMode === "manual-locked") {
+		lines.push(
+			"- Session is user-locked: do NOT pass `sessionLabel` automatically (only with `userRequested: true` when explicitly asked).",
+		);
+	} else if (sessionMode === "inspect-first") {
+		lines.push(
+			"- Session is untracked: if its label is a meaningless random/generic placeholder (e.g. `floral-ember`, `Onboarding`, `default`), rename it on the first request that identifies the work. If it already looks like a meaningful project, repository, or user-chosen name (including any Chinese label or workspace name), treat it as user-named and do NOT overwrite it automatically.",
+		);
+	}
+
+	if (currentWin && windowMode === "manual-locked") {
+		lines.push(
+			"- Current tab is user-locked: do NOT pass `windowLabel` automatically (only with `userRequested: true` when explicitly asked).",
+		);
+	} else if (currentWin && windowMode === "inspect-first") {
+		lines.push(
+			"- Current tab is untracked: rename it if its label is a generic placeholder (e.g. `Window 264dc4ae`, `shell`, `Untitled`); if it already looks like a meaningful user-chosen name, do NOT overwrite it automatically.",
+		);
+	}
+
+	if (sessionMode !== "manual-locked" || (currentWin && windowMode !== "manual-locked")) {
+		lines.push(
+			"- Name unlocked target(s) on the first request that identifies the work, without waiting for the user to ask. Skip greetings or vague questions.",
+		);
+	}
+
+	if (currentWin && windowMode !== "manual-locked") {
+		lines.push(
+			"- Tab naming (`windowLabel`): reflect the specific task in this tab (e.g. `PR44363检视`). Keep it while continuing the same task; update it if this tab clearly pivots. If this tab has multiple panes/splits (`blockCount > 1`) working on sibling subtasks and the current auto-managed tab label is too narrow (covers only one pane/ID), generalize the tab label to their shared theme instead of replacing it with another single-pane ID.",
+		);
+	}
+
+	if (sessionMode !== "manual-locked") {
+		lines.push(
+			"- Session naming (`sessionLabel`): in a single-tab session, match the task (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视意见` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视意见`) — do NOT overwrite it with only the new tab's narrow ID.",
+		);
+	}
+
+	lines.push(
+		"- Language & style: match the user's language. For Chinese conversations, use a concise Chinese label (4-10 characters, e.g. `排查PDF乱码`, `PR检视意见`, `PR44363检视`); for English conversations, use 2-4 concise lowercase words joined by hyphens (e.g. `fix-login-redirect`, `pr-review`). No quotes or trailing punctuation.",
+		"- Keep any mention of the rename brief (or omit it). If renaming fails, continue the task.",
+	);
+
+	return lines.join("\n");
+}
+
+const rexRenameParameters = {
+	type: "object",
+	properties: {
+		sessionLabel: {
+			type: "string",
+			description:
+				"New concise label for the current Rex session (sidebar). Omit to leave unchanged.",
+		},
+		windowLabel: {
+			type: "string",
+			description: "New concise label for the current Rex tab (window). Omit to leave unchanged.",
+		},
+		userRequested: {
+			type: "boolean",
+			description:
+				"Set true ONLY when the user explicitly asked to rename the session or tab.",
+		},
+	},
+	additionalProperties: false,
+} as const;
 
 export default function (pi: ExtensionAPI) {
 	let cachedBaseContext: string | null | undefined = undefined;
-	let lastKnownInfo: RexSessionInfo | null = null;
-	let lastMode: OwnershipMode | null = null;
+	let lastKnownInspect: RexInspectState | null = null;
+	let lastSessionMode: OwnershipMode | null = null;
+	let lastWindowMode: OwnershipMode | null = null;
+	let turnStartSnapshot: {
+		inspect: RexInspectState;
+		sessionMode: OwnershipMode;
+		windowMode: OwnershipMode | null;
+	} | null = null;
 
 	async function getBaseContext(): Promise<string | null> {
 		if (cachedBaseContext !== undefined) return cachedBaseContext;
@@ -288,25 +812,130 @@ export default function (pi: ExtensionAPI) {
 		return cachedBaseContext;
 	}
 
-	async function syncState(): Promise<{
-		baseContext: string;
-		info: RexSessionInfo;
-		mode: OwnershipMode;
-	} | null> {
+	async function syncState(): Promise<RexResolvedState | null> {
 		if (!isInRex()) return null;
-		const [baseContext, info] = await Promise.all([getBaseContext(), inspectRexSession()]);
-		if (!baseContext || !info) return null;
-		const mode = resolveOwnership(info);
-		lastKnownInfo = info;
-		lastMode = mode;
-		return { baseContext, info, mode };
+		const [baseContext, inspect] = await Promise.all([getBaseContext(), inspectRexState()]);
+		if (!baseContext || !inspect) return null;
+
+		const sessionMode = resolveTargetOwnership({
+			id: inspect.sessionId,
+			label: inspect.sessionLabel,
+			kind: "session",
+		});
+		const windowMode = inspect.currentWindow
+			? resolveTargetOwnership({
+					id: inspect.currentWindow.windowId,
+					label: inspect.currentWindow.label,
+					kind: "window",
+					sessionId: inspect.sessionId,
+				})
+			: null;
+
+		lastKnownInspect = inspect;
+		lastSessionMode = sessionMode;
+		lastWindowMode = windowMode;
+
+		return { baseContext, inspect, sessionMode, windowMode };
+	}
+
+	function recordExternalShellRename(
+		live: RexInspectState,
+		prevInspect: RexInspectState | null,
+		prevSessionMode: OwnershipMode | null,
+		prevWindowMode: OwnershipMode | null,
+		flags: { checkSession: boolean; checkWindow: boolean },
+	): void {
+		const server = getCurrentServer();
+		const now = Date.now();
+
+		if (flags.checkSession && live.sessionLabel && live.sessionLabel !== prevInspect?.sessionLabel) {
+			const store = loadStore();
+			if (prevSessionMode === "manual-locked" || store[live.sessionId]?.locked) {
+				store[live.sessionId] = {
+					...store[live.sessionId],
+					kind: "session",
+					locked: true,
+					server,
+					updatedAt: now,
+				};
+				lastSessionMode = "manual-locked";
+			} else {
+				store[live.sessionId] = {
+					kind: "session",
+					autoLabel: live.sessionLabel,
+					locked: false,
+					server,
+					updatedAt: now,
+				};
+				lastSessionMode = "auto-managed";
+			}
+			saveStore(store);
+		}
+
+		if (
+			flags.checkWindow &&
+			live.currentWindow &&
+			live.currentWindow.label &&
+			live.currentWindow.label !== prevInspect?.currentWindow?.label
+		) {
+			const win = live.currentWindow;
+			const store = loadStore();
+			if (prevWindowMode === "manual-locked" || store[win.windowId]?.locked) {
+				store[win.windowId] = {
+					...store[win.windowId],
+					kind: "window",
+					sessionId: live.sessionId,
+					locked: true,
+					server,
+					updatedAt: now,
+				};
+				lastWindowMode = "manual-locked";
+			} else {
+				store[win.windowId] = {
+					kind: "window",
+					sessionId: live.sessionId,
+					autoLabel: win.label,
+					locked: false,
+					server,
+					updatedAt: now,
+				};
+				lastWindowMode = "auto-managed";
+			}
+			saveStore(store);
+		}
+
+		lastKnownInspect = live;
+	}
+
+	if (isInRex()) {
+		pi.registerTool({
+			name: "rex_rename",
+			label: "Rex Rename",
+			description:
+				"Rename the current Rex session (sidebar) and/or current Rex tab (window). Automatically tracks agent-managed labels and blocks overwriting user-locked labels unless userRequested is true.",
+			promptSnippet:
+				"Rename the current Rex session and/or tab while preserving user-locked labels",
+			parameters: rexRenameParameters as any,
+			async execute(_toolCallId, params) {
+				const outcome = await performProtectedRename(params as RexRenameParams, {
+					inspect: inspectRexState,
+					execRex: runRex,
+				});
+				// Refresh cached state after rename so subsequent hooks see latest labels.
+				await syncState();
+				return {
+					content: [{ type: "text", text: outcome.summary }],
+					details: outcome,
+				};
+			},
+		});
 	}
 
 	pi.on("session_start", async () => {
 		if (!isInRex()) return;
 		const state = await syncState();
 		if (state) {
-			void pruneClosedSessions(state.info.sessionId);
+			void pruneClosedEntries(state.inspect);
 		}
 	});
 
@@ -314,46 +943,84 @@ export default function (pi: ExtensionAPI) {
 		if (!isInRex()) return;
 		const state = await syncState();
 		if (!state) return;
+		turnStartSnapshot = {
+			inspect: state.inspect,
+			sessionMode: state.sessionMode,
+			windowMode: state.windowMode,
+		};
 		event.systemPromptOptions.sections.rex = [
 			state.baseContext,
-			buildNamingInstructions(state.info, state.mode),
+			buildNamingInstructions(state.inspect, state.sessionMode, state.windowMode),
 		].join("\n\n");
 	});
 
+	// Fallback tracker for direct shell / codemode calls to `rex session rename` or `rex window rename`.
 	pi.on("tool_result", async (event) => {
-		if (!isInRex() || event.toolName !== "bash" || event.isError) return;
-		const command = typeof event.input.command === "string" ? event.input.command : "";
-		if (!/\brex\b[\s\S]*\bsession\s+rename\b/.test(command)) return;
+		if (!isInRex() || event.isError) return;
+		let snippet = "";
+		if (event.toolName === "bash" && typeof event.input.command === "string") {
+			snippet = event.input.command;
+		} else if (event.toolName === "codemode" && typeof event.input.code === "string") {
+			snippet = event.input.code;
+		} else {
+			return;
+		}
 
-		const prevLabel = lastKnownInfo?.label;
-		const prevMode = lastMode;
-		const live = await inspectRexSession();
+		const checkSession = /\brex\b[\s\S]*\bsession\s+rename\b/.test(snippet);
+		const checkWindow = /\brex\b[\s\S]*\bwindow\s+rename\b/.test(snippet);
+		if (!checkSession && !checkWindow) return;
+
+		const live = await inspectRexState();
+		if (!live) return;
+		recordExternalShellRename(live, lastKnownInspect, lastSessionMode, lastWindowMode, {
+			checkSession,
+			checkWindow,
+		});
+	});
+
+	// Fallback reconciliation for ACP / provider-native shell tools (e.g. Antigravity run_command)
+	// that execute `rex session/window rename` without firing Pi's `tool_result` event.
+	pi.on("agent_end", async (event) => {
+		if (!isInRex() || !turnStartSnapshot) return;
+		const snapshot = turnStartSnapshot;
+		turnStartSnapshot = null;
+
+		const live = await inspectRexState();
 		if (!live) return;
 
-		// Only update ownership record if THIS session's label actually changed.
-		if (live.label && live.label !== prevLabel) {
-			const store = loadStore();
-			if (prevMode === "manual-locked" || store[live.sessionId]?.locked) {
-				// Stay locked if the session was already user-locked.
-				store[live.sessionId] = {
-					...store[live.sessionId],
-					locked: true,
-					server: getCurrentServer(),
-					updatedAt: Date.now(),
-				};
-				lastMode = "manual-locked";
-			} else {
-				store[live.sessionId] = {
-					autoLabel: live.label,
-					locked: false,
-					server: getCurrentServer(),
-					updatedAt: Date.now(),
-				};
-				lastMode = "auto-managed";
-			}
-			saveStore(store);
+		const evidence = extractRenameEvidenceFromMessages(
+			Array.isArray(event.messages) ? event.messages : [],
+		);
+
+		const sessionChanged =
+			Boolean(live.sessionLabel) && live.sessionLabel !== snapshot.inspect.sessionLabel;
+		const windowChanged =
+			Boolean(live.currentWindow?.label) &&
+			live.currentWindow?.label !== snapshot.inspect.currentWindow?.label;
+
+		const shouldRecordSession =
+			sessionChanged &&
+			snapshot.sessionMode !== "manual-locked" &&
+			(evidence.sessionRenamed || isBuiltinPlaceholder(snapshot.inspect.sessionLabel));
+
+		const shouldRecordWindow =
+			windowChanged &&
+			snapshot.windowMode !== "manual-locked" &&
+			(evidence.windowRenamed ||
+				isBuiltinWindowPlaceholder(snapshot.inspect.currentWindow?.label ?? ""));
+
+		if (shouldRecordSession || shouldRecordWindow) {
+			recordExternalShellRename(
+				live,
+				snapshot.inspect,
+				snapshot.sessionMode,
+				snapshot.windowMode,
+				{
+					checkSession: shouldRecordSession,
+					checkWindow: shouldRecordWindow,
+				},
+			);
 		}
-		lastKnownInfo = live;
 	});
 
 	function requireRex(ctx: ExtensionContext): boolean {
@@ -364,85 +1031,180 @@ export default function (pi: ExtensionAPI) {
 		return true;
 	}
 
+	function parseScopeArg(args: string): "session" | "tab" | "all" | null {
+		const normalized = args.trim().toLowerCase();
+		if (!normalized || normalized === "session") return "session";
+		if (normalized === "tab" || normalized === "window") return "tab";
+		if (normalized === "all" || normalized === "both") return "all";
+		return null;
+	}
+
 	pi.registerCommand("rex-name", {
 		description: "Rename current Rex session and lock it against auto-renaming",
 		handler: async (args, ctx) => {
 			if (!requireRex(ctx)) return;
-			const label = args.trim();
+			const label = sanitizeLabel(args);
 			if (!label) {
 				ctx.ui.notify("用法: /rex-name <新名称>", "warning");
 				return;
 			}
-			const out = await runRex(["session", "rename", label]);
+			const liveBefore = await inspectRexState();
+			const renameArgs = liveBefore
+				? ["session", "rename", liveBefore.sessionId, label]
+				: ["session", "rename", label];
+			const out = await runRex(renameArgs);
 			if (out === null) {
 				ctx.ui.notify(`Rex session 重命名失败: ${label}`, "error");
 				return;
 			}
-			const live = await inspectRexSession();
+			const live = await inspectRexState();
 			if (live) {
-				const store = loadStore();
-				store[live.sessionId] = {
-					...store[live.sessionId],
+				updateStoreEntry(live.sessionId, (prev) => ({
+					...prev,
+					kind: "session",
 					locked: true,
 					server: getCurrentServer(),
 					updatedAt: Date.now(),
-				};
-				saveStore(store);
-				lastKnownInfo = live;
-				lastMode = "manual-locked";
+				}));
+				lastKnownInspect = live;
+				lastSessionMode = "manual-locked";
 			}
 			ctx.ui.notify(`Rex session 已重命名为「${label}」并锁定（不再自动覆盖）。`, "info");
 		},
 	});
 
-	pi.registerCommand("rex-lock", {
-		description: "Lock current Rex session name against automatic updates",
-		handler: async (_args, ctx) => {
+	pi.registerCommand("rex-tab-name", {
+		description: "Rename current Rex tab (window) and lock it against auto-renaming",
+		handler: async (args, ctx) => {
 			if (!requireRex(ctx)) return;
-			const live = await inspectRexSession();
+			const label = sanitizeLabel(args);
+			if (!label) {
+				ctx.ui.notify("用法: /rex-tab-name <新名称>", "warning");
+				return;
+			}
+			const liveBefore = await inspectRexState();
+			if (!liveBefore?.currentWindow) {
+				ctx.ui.notify("无法获取当前 Rex tab 信息。", "error");
+				return;
+			}
+			const out = await runRex(["window", "rename", liveBefore.currentWindow.windowId, label]);
+			if (out === null) {
+				ctx.ui.notify(`Rex tab 重命名失败: ${label}`, "error");
+				return;
+			}
+			const live = await inspectRexState();
+			if (live?.currentWindow) {
+				updateStoreEntry(live.currentWindow.windowId, (prev) => ({
+					...prev,
+					kind: "window",
+					sessionId: live.sessionId,
+					locked: true,
+					server: getCurrentServer(),
+					updatedAt: Date.now(),
+				}));
+				lastKnownInspect = live;
+				lastWindowMode = "manual-locked";
+			}
+			ctx.ui.notify(`当前 Rex tab 已重命名为「${label}」并锁定（不再自动覆盖）。`, "info");
+		},
+	});
+
+	pi.registerCommand("rex-lock", {
+		description: "Lock Rex session/tab name against automatic updates (/rex-lock [session|tab|all])",
+		handler: async (args, ctx) => {
+			if (!requireRex(ctx)) return;
+			const scope = parseScopeArg(args);
+			if (!scope) {
+				ctx.ui.notify("用法: /rex-lock [session|tab|all]", "warning");
+				return;
+			}
+			const live = await inspectRexState();
 			if (!live) {
 				ctx.ui.notify("无法获取当前 Rex session 信息。", "error");
 				return;
 			}
-			const store = loadStore();
-			store[live.sessionId] = {
-				...store[live.sessionId],
-				locked: true,
-				server: getCurrentServer(),
-				updatedAt: Date.now(),
-			};
-			saveStore(store);
-			lastKnownInfo = live;
-			lastMode = "manual-locked";
-			ctx.ui.notify(`已锁定当前 Rex session 名称「${live.label}」，不再自动更新。`, "info");
+			const server = getCurrentServer();
+			const now = Date.now();
+			const lockedParts: string[] = [];
+
+			if (scope === "session" || scope === "all") {
+				updateStoreEntry(live.sessionId, (prev) => ({
+					...prev,
+					kind: "session",
+					locked: true,
+					server,
+					updatedAt: now,
+				}));
+				lastSessionMode = "manual-locked";
+				lockedParts.push(`Session「${live.sessionLabel || "(空)"}」`);
+			}
+			if ((scope === "tab" || scope === "all") && live.currentWindow) {
+				const win = live.currentWindow;
+				updateStoreEntry(win.windowId, (prev) => ({
+					...prev,
+					kind: "window",
+					sessionId: live.sessionId,
+					locked: true,
+					server,
+					updatedAt: now,
+				}));
+				lastWindowMode = "manual-locked";
+				lockedParts.push(`Tab「${win.label || "(空)"}」`);
+			}
+			lastKnownInspect = live;
+			ctx.ui.notify(`已锁定 ${lockedParts.join("、")}，不再自动更新。`, "info");
 		},
 	});
 
 	pi.registerCommand("rex-unlock", {
-		description: "Allow Pi to automatically update current Rex session name",
-		handler: async (_args, ctx) => {
+		description: "Allow Pi to auto-update Rex session/tab name (/rex-unlock [session|tab|all])",
+		handler: async (args, ctx) => {
 			if (!requireRex(ctx)) return;
-			const live = await inspectRexSession();
+			const scope = parseScopeArg(args);
+			if (!scope) {
+				ctx.ui.notify("用法: /rex-unlock [session|tab|all]", "warning");
+				return;
+			}
+			const live = await inspectRexState();
 			if (!live) {
 				ctx.ui.notify("无法获取当前 Rex session 信息。", "error");
 				return;
 			}
-			const store = loadStore();
-			store[live.sessionId] = {
-				autoLabel: live.label,
-				locked: false,
-				server: getCurrentServer(),
-				updatedAt: Date.now(),
-			};
-			saveStore(store);
-			lastKnownInfo = live;
-			lastMode = "auto-managed";
-			ctx.ui.notify(`已解锁当前 Rex session「${live.label}」，允许随任务自动更新。`, "info");
+			const server = getCurrentServer();
+			const now = Date.now();
+			const unlockedParts: string[] = [];
+
+			if (scope === "session" || scope === "all") {
+				updateStoreEntry(live.sessionId, () => ({
+					kind: "session",
+					autoLabel: live.sessionLabel,
+					locked: false,
+					server,
+					updatedAt: now,
+				}));
+				lastSessionMode = "auto-managed";
+				unlockedParts.push(`Session「${live.sessionLabel || "(空)"}」`);
+			}
+			if ((scope === "tab" || scope === "all") && live.currentWindow) {
+				const win = live.currentWindow;
+				updateStoreEntry(win.windowId, () => ({
+					kind: "window",
+					sessionId: live.sessionId,
+					autoLabel: win.label,
+					locked: false,
+					server,
+					updatedAt: now,
+				}));
+				lastWindowMode = "auto-managed";
+				unlockedParts.push(`Tab「${win.label || "(空)"}」`);
+			}
+			lastKnownInspect = live;
+			ctx.ui.notify(`已解锁 ${unlockedParts.join("、")}，恢复随任务自动更新。`, "info");
 		},
 	});
 
 	pi.registerCommand("rex-status", {
-		description: "Show current Rex session name and auto-naming status",
+		description: "Show current Rex session and tab names and auto-naming status",
 		handler: async (_args, ctx) => {
 			if (!requireRex(ctx)) return;
 			const state = await syncState();
@@ -451,14 +1213,22 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const modeText: Record<OwnershipMode, string> = {
-				"auto-managed": "自动管理（随任务更新）",
-				"inspect-first": "首次观察（若为默认随机名则自动命名，否则保留）",
-				"manual-locked": "已锁定（手动名称，禁止自动覆盖）",
+				"auto-managed": "自动管理",
+				"inspect-first": "首次观察",
+				"manual-locked": "已锁定",
 			};
-			ctx.ui.notify(
-				`Rex session: ${state.info.label || "(空)"} | 状态: ${modeText[state.mode]}`,
-				"info",
-			);
+			const parts = [
+				`Session: ${state.inspect.sessionLabel || "(空)"} [${modeText[state.sessionMode]}]`,
+			];
+			if (state.inspect.currentWindow && state.windowMode) {
+				parts.push(
+					`Tab: ${state.inspect.currentWindow.label || "(空)"} [${modeText[state.windowMode]}]`,
+				);
+			}
+			if (state.inspect.windows.length > 1) {
+				parts.push(`共 ${state.inspect.windows.length} 个 Tab`);
+			}
+			ctx.ui.notify(parts.join(" | "), "info");
 		},
 	});
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Added dedicated `rex_rename` tool (with hard code-level guard against overwriting user-locked labels) so renames are persisted immediately across all providers including `antigravity-acp` and parallel tabs.
+- Added fallback rename tracking for `codemode` in `tool_result` and provider-native shell calls in `agent_end`.
+- Added two-level Session + Tab (window) ownership tracking, auto-naming, and independent locking.
+- Added multi-tab (session level) and multi-pane/split (tab level) generalization rules so narrow single-subtask labels broaden to a shared theme when sibling subtasks are added.
+- Extended garbage collection on `session_start` to also prune closed tabs and tabs belonging to closed sessions.
+- Added `/rex-tab-name` and optional `[session|tab|all]` scope argument to `/rex-lock` and `/rex-unlock`; enhanced `/rex-status` to display both session and tab status.
+
 ## 0.1.0
 
 - Initial release.

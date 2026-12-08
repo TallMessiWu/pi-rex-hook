@@ -1,7 +1,7 @@
 {
   "name": "pi-rex-hook",
-  "version": "0.1.0",
-  "description": "Pi extension that bridges Rex terminal session-start context and smart session naming (auto-updates agent names, preserves manual names)",
+  "version": "0.2.0",
+  "description": "Pi extension that bridges Rex terminal session-start context and smart two-level Session + Tab auto-naming with manual-lock protection",
   "license": "MIT",
   "type": "module",
   "repository": {
