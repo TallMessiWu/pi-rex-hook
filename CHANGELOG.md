@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Skip automatically renaming single-pane Rex tabs (`blockCount <= 1`) so Rex displays the pane's own terminal title in the tab bar; only synthesize a tab label when a tab has multiple panes (or when the user explicitly requests a tab rename).
+- Added `needsRexAutoNaming` and `windowBlockCount` handling in `shouldMarkNamingDone` so a locked session with a 1-pane tab completes naming immediately without probing.
+
 ## 0.4.0
 
 - Switched to one-time per-session Rex naming: naming policy and full `Session layout` (with per-pane probing) are injected only until the session/tab naming decision completes (skipping pure greetings on turn 1).

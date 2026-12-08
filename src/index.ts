@@ -271,22 +271,39 @@ export function isShortGreeting(text: unknown): boolean {
 	return GREETING_RE.test(trimmed);
 }
 
+/** Return true if either Rex session or current multi-pane tab is eligible for automatic naming. */
+export function needsRexAutoNaming(
+	inspect: RexInspectState,
+	sessionMode: OwnershipMode,
+	windowMode: OwnershipMode | null,
+): boolean {
+	const needsSession = sessionMode !== "manual-locked";
+	const needsWindow = Boolean(
+		inspect?.currentWindow &&
+			inspect.currentWindow.blockCount > 1 &&
+			windowMode !== "manual-locked",
+	);
+	return needsSession || needsWindow;
+}
+
 /** Decide at the end of a turn whether one-time naming is finished for this session. */
 export function shouldMarkNamingDone(params: {
 	sessionMode: OwnershipMode;
 	windowMode: OwnershipMode | null;
 	sessionLabel: string;
 	windowLabel: string;
+	windowBlockCount?: number;
 	renamedThisSession: boolean;
 	sessionChanged: boolean;
 	windowChanged: boolean;
 	lastUserPrompt: string;
 	namingPromptTurns: number;
 }): boolean {
-	const bothLocked =
+	const blockCount = params.windowBlockCount ?? 2;
+	const noRexTarget =
 		params.sessionMode === "manual-locked" &&
-		(params.windowMode === null || params.windowMode === "manual-locked");
-	if (bothLocked) return true;
+		(params.windowMode === null || params.windowMode === "manual-locked" || blockCount <= 1);
+	if (noRexTarget) return true;
 	if (params.renamedThisSession || params.sessionChanged || params.windowChanged) return true;
 	const turns = params.namingPromptTurns ?? 1;
 	if (isShortGreeting(params.lastUserPrompt) && turns < 2) return false;
@@ -296,6 +313,7 @@ export function shouldMarkNamingDone(params: {
 	const windowDone =
 		params.windowMode === null ||
 		params.windowMode === "manual-locked" ||
+		blockCount <= 1 ||
 		!isBuiltinWindowPlaceholder(params.windowLabel);
 	return sessionDone && windowDone;
 }
@@ -1126,9 +1144,13 @@ export function buildNamingInstructions(
 
 	const bothLocked =
 		sessionMode === "manual-locked" && (windowMode === null || windowMode === "manual-locked");
-	if (bothLocked) {
+	const isMultiPaneTab = Boolean(currentWin && currentWin.blockCount > 1);
+	const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
+	if (noRexTarget) {
 		lines.push(
-			"- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them.",
+			bothLocked
+				? "- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them."
+				: "- The Rex session is user-locked and the current tab has only 1 pane, so do NOT automatically rename either of them (let Rex show the pane's own title).",
 			"- Only call `rex_rename` with `userRequested: true` if the user explicitly asks to rename them.",
 		);
 		return lines.join("\n");
@@ -1159,7 +1181,7 @@ export function buildNamingInstructions(
 		lines.push(
 			"- Current tab is user-locked: do NOT pass `windowLabel` automatically (only with `userRequested: true` when explicitly asked).",
 		);
-	} else if (currentWin && windowMode === "inspect-first") {
+	} else if (currentWin && windowMode === "inspect-first" && isMultiPaneTab) {
 		lines.push(
 			"- Current tab is untracked: rename it if its label is a generic placeholder (e.g. `Window 264dc4ae`, `shell`, `Untitled`); if it already looks like a meaningful user-chosen name, do NOT overwrite it automatically.",
 		);
@@ -1171,13 +1193,15 @@ export function buildNamingInstructions(
 
 	if (currentWin && windowMode !== "manual-locked") {
 		lines.push(
-			"- Tab naming (`windowLabel`): the tab label names the group of panes in the current tab. With one pane, reflect this conversation's task. With several panes, synthesize one concise shared theme from all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info.",
+			isMultiPaneTab
+				? "- Tab naming (`windowLabel`): this tab has multiple panes — synthesize one concise shared theme from all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info."
+				: "- Tab naming (`windowLabel`): this tab has only 1 pane — do NOT pass `windowLabel` automatically (let Rex display the pane's own title). Only rename a tab when it has multiple panes or when the user explicitly asks (`userRequested: true`).",
 		);
 	}
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: pass `sessionLabel` in the same `rex_rename` call. With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
+			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: call `rex_rename` with `sessionLabel` (omit `windowLabel` when the tab has only 1 pane). With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
 		);
 	}
 
@@ -1499,10 +1523,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const bothLocked =
-			state.sessionMode === "manual-locked" &&
-			(state.windowMode === null || state.windowMode === "manual-locked");
-		if (bothLocked) {
+		const noRexTarget = !needsRexAutoNaming(state.inspect, state.sessionMode, state.windowMode);
+		if (noRexTarget) {
 			namingDone = true;
 			event.systemPromptOptions.sections.rex = [
 				state.baseContext,
@@ -1635,6 +1657,7 @@ export default function (pi: ExtensionAPI) {
 					windowMode: lastWindowMode ?? snapshot.windowMode,
 					sessionLabel: live.sessionLabel,
 					windowLabel: live.currentWindow?.label ?? "",
+					windowBlockCount: live.currentWindow?.blockCount ?? 0,
 					renamedThisSession,
 					sessionChanged,
 					windowChanged,
@@ -1692,7 +1715,11 @@ export default function (pi: ExtensionAPI) {
 				}));
 				lastKnownInspect = live;
 				lastSessionMode = "manual-locked";
-				if (lastWindowMode === null || lastWindowMode === "manual-locked") {
+				if (
+					(live.currentWindow?.blockCount ?? 0) <= 1 ||
+					lastWindowMode === null ||
+					lastWindowMode === "manual-locked"
+				) {
 					namingDone = true;
 				}
 			}

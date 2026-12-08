@@ -1,6 +1,6 @@
 {
   "name": "pi-rex-hook",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Pi extension that bridges Rex terminal session-start context and smart two-level Session + Tab auto-naming with manual-lock protection",
   "license": "MIT",
   "type": "module",

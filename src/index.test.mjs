@@ -16,6 +16,7 @@ import {
 	isBuiltinWindowPlaceholder,
 	isShortGreeting,
 	loadStore,
+	needsRexAutoNaming,
 	normalizeTerminalTitle,
 	parseSessionInspect,
 	performProtectedRename,
@@ -419,7 +420,7 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 	assert.match(autoPrompt, /Tab `Window 36b4bb90` \(current tab\):/);
 	assert.doesNotMatch(autoPrompt, /Other named tabs/);
 	assert.match(autoPrompt, /2 panes\)/);
-	assert.match(autoPrompt, /synthesize/);
+	assert.match(autoPrompt, /this tab has multiple panes — synthesize/);
 	assert.match(autoPrompt, /rex_rename/);
 	assert.match(autoPrompt, /`PR检视`/);
 	assert.doesNotMatch(autoPrompt, /4-10 characters/);
@@ -589,7 +590,9 @@ test("buildNamingInstructions renders the enriched session layout", async () => 
 	assert.match(text, /Tab `pi\u81ea\u52a8\u5316` \(current tab\):\n {2}- this conversation \(you\)/);
 	assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
 	assert.match(text, /idle shell \(zsh, in Codes\)/);
-	assert.match(text, /pass `sessionLabel` in the same/);
+	assert.match(text, /call `rex_rename` with `sessionLabel`/);
+	assert.match(text, /do NOT pass `windowLabel` automatically/);
+	assert.doesNotMatch(text, /Current tab is untracked/);
 
 	const single = buildNamingInstructions(
 		{ sessionId: "s", sessionLabel: "x", windows: [windows[0]], currentWindow: windows[0] },
@@ -600,7 +603,30 @@ test("buildNamingInstructions renders the enriched session layout", async () => 
 	assert.match(single, /1 tab[;)]/);
 	assert.match(single, /One-time naming/);
 	assert.match(single, /Current Pi conversation name: `Pi 命名优化`/);
+
+	assert.equal(
+		needsRexAutoNaming(
+			{ sessionId: "s", sessionLabel: "Custom", windows: [windows[0]], currentWindow: windows[0] },
+			"manual-locked",
+			"auto-managed",
+		),
+		false,
+	);
+	assert.equal(
+		needsRexAutoNaming(
+			{ sessionId: "s", sessionLabel: "Custom", windows: [windows[0]], currentWindow: windows[0] },
+			"auto-managed",
+			"auto-managed",
+		),
+		true,
+	);
+	assert.equal(needsRexAutoNaming(multiTabInspectForNaming(), "manual-locked", "auto-managed"), true);
 });
+
+function multiTabInspectForNaming() {
+	const w = { windowId: "w", label: "Window 1", blockIds: ["b1", "b2"], blockCount: 2 };
+	return { sessionId: "s", sessionLabel: "Custom", windows: [w], currentWindow: w };
+}
 
 test("isShortGreeting, shouldMarkNamingDone, and buildCompletedNamingInstructions", () => {
 	assert.equal(isShortGreeting(""), true);
@@ -660,6 +686,21 @@ test("isShortGreeting, shouldMarkNamingDone, and buildCompletedNamingInstruction
 			sessionChanged: false,
 			windowChanged: false,
 			lastUserPrompt: "hi",
+			namingPromptTurns: 1,
+		}),
+		true,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "manual-locked",
+			windowMode: "auto-managed",
+			sessionLabel: "A",
+			windowLabel: "Window 1234",
+			windowBlockCount: 1,
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "你好",
 			namingPromptTurns: 1,
 		}),
 		true,

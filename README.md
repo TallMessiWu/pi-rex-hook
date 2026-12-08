@@ -14,7 +14,7 @@
   - **多 Tab 向上泛化**：当同一自动管理的 Session 下多个 Tab 处理同类子任务时（例如 Tab 1 看 `PR 44363`、Tab 2 看 `PR 44364`），两个 Tab 分别保持各自具体名（如 `PR44363检视`、`PR44364检视`），外层 Session 自动向上泛化为共同主题（如 `PR检视`）。
   - **多 Split 向上泛化**：同一自动管理的 Tab 内若有多个分屏（block）并行处理同类子任务，Tab 名同样会向上泛化。
   - **首次观察（`inspect-first`）**：未记录过的非空名称交给模型判断——若是 Rex 自动生成的无意义随机词（如 `floral-ember`、`Onboarding`）则自动命名；若已是明确的项目名或中文自定义名则保留不动。内置默认占位名（如 `Window 264dc4ae`）直接进入自动管理。
-- **Session → Tab → Pane 全局布局感知 + 一次命名零开销**：仅在当前会话尚未完成一次命名决策前探测并注入当前 Session 下每个 Tab 及其所有 Pane（Rex block）的终端标题或前台进程（当前 Pane 标注为 `this conversation (you)`），综合生成 Tab 与 Session 名（Pi 会话名本身由 `pi-session-name-early` 等独立插件负责）；命名完成（或全锁定）后后续轮次不再探测其他 Pane，仅保留静态短提示，保证 Prompt Cache 命中（用户口头明确要求改名时仍可通过 `rex_rename` 执行）。
+- **Session → Tab → Pane 全局布局感知 + 一次命名零开销**：仅在当前会话尚未完成一次命名决策前探测并注入当前 Session 下每个 Tab 及其所有 Pane（Rex block）的终端标题或前台进程（当前 Pane 标注为 `this conversation (you)`）。仅在多 Pane 分屏时综合命名 Tab，单 Pane Tab 不自动改 Tab 名（直接让 Rex 显示该 Pane 自身的终端标题）；Session 名综合其下所有 Tab（默认名的 Tab 则看其 Pane 标题）命名。命名完成（或无需自动命名）后后续轮次不再探测其他 Pane，仅保留静态短提示，保证 Prompt Cache 命中（用户口头明确要求改名时仍可通过 `rex_rename` 执行）。
 - **跟随对话语言**：简洁优先、按需可长——中文对话起简短清晰的中文/中英混排标签（如 `PR检视`、`排查PDF乱码`、`PR44363检视`），避免塞入“批量/并行/调度”等冗余修饰词；英文对话使用小写短横线标签（如 `pr-review`、`fix-login-redirect`）。
 - **自动回收已关闭 Session 与 Tab**：每次 `session_start` 后台对照 `rex session ls --json` 与当前 session 的 window 列表，清理当前 Rex server 已关闭的 session 和 tab 记录（不影响其他远程 server 记录），并附带 90 天过期兜底。
 
