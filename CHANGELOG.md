@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Naming prompt now includes a full Session → Tab → Pane layout: every pane (Rex block) in the session is listed with its terminal title, falling back to its foreground program and working directory (`idle shell (zsh, in Codes)`). The current pane is never probed and is shown as `this conversation (you)`; at most 16 panes are probed/rendered.
+- Tab names are synthesized from all panes in the tab; session names are synthesized from all tabs (default-named tabs are judged by their pane titles). In a single-working-tab session the session label follows the tab topic and is renamed in the same `rex_rename` call.
+- The prompt now always states the tab count and pane count (`1 tab`, `3 panes`) and no longer prints `Other named tabs in this Rex session`.
+- New exports: `normalizeTerminalTitle`, `probePane`, `enrichInspectWithBlockInfo`, `describePane`; `parseSessionInspect` now returns per-window `blocks`.
+
 ## 0.2.2
 
 - Lock `userRequested: true` renames by default (including when confirming an unchanged label) so natural-language rename requests are treated as user-locked, with an optional `lock` parameter on `rex_rename` to override explicitly.

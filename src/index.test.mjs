@@ -5,15 +5,19 @@ import path from "node:path";
 import test from "node:test";
 import {
 	buildNamingInstructions,
+	describePane,
 	detectRexCreateCommand,
+	enrichInspectWithBlockInfo,
 	extractCreateEvidenceFromMessages,
 	extractCreatedIdsFromOutput,
 	extractRenameEvidenceFromMessages,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
 	loadStore,
+	normalizeTerminalTitle,
 	parseSessionInspect,
 	performProtectedRename,
+	probePane,
 	pruneStoreEntries,
 	registerAutoManagedCreatedTargets,
 	resolveOwnership,
@@ -84,6 +88,10 @@ test("parseSessionInspect resolves current window by REX_BLOCK even when unfocus
 	assert.equal(parsed.windows.length, 2);
 	assert.equal(parsed.currentWindow?.windowId, "window:w2");
 	assert.equal(parsed.currentWindow?.blockCount, 2);
+	assert.deepEqual(parsed.currentWindow?.blocks, [
+		{ blockId: "block:b2", label: "" },
+		{ blockId: "block:b3", label: "" },
+	]);
 });
 
 test("resolveOwnership & resolveTargetOwnership track session and window independently", () => {
@@ -402,10 +410,13 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 	};
 
 	const autoPrompt = buildNamingInstructions(multiTabInspect, "auto-managed", "auto-managed");
-	assert.match(autoPrompt, /2 tabs in session/);
-	assert.match(autoPrompt, /Other named tabs in this Rex session: `PR44363检视`/);
-	assert.match(autoPrompt, /2 panes\/splits in this tab/);
-	assert.match(autoPrompt, /generalize/);
+	assert.match(autoPrompt, /2 tabs/);
+	assert.match(autoPrompt, /Session layout/);
+	assert.match(autoPrompt, /Tab `PR44363检视`:/);
+	assert.match(autoPrompt, /Tab `Window 36b4bb90` \(current tab\):/);
+	assert.doesNotMatch(autoPrompt, /Other named tabs/);
+	assert.match(autoPrompt, /2 panes\)/);
+	assert.match(autoPrompt, /synthesize/);
 	assert.match(autoPrompt, /rex_rename/);
 	assert.match(autoPrompt, /`PR检视`/);
 	assert.doesNotMatch(autoPrompt, /4-10 characters/);
@@ -426,7 +437,161 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 		"manual-locked",
 	);
 	assert.match(bothLockedPrompt, /Do NOT automatically rename either/);
-	assert.doesNotMatch(bothLockedPrompt, /generalize/);
+	assert.doesNotMatch(bothLockedPrompt, /Session layout/);
+});
+
+function makeFakeRex(table, calls = []) {
+	return async (args) => {
+		calls.push(args);
+		const blockId = args[3];
+		const method = args[4];
+		const entry = table[blockId]?.[method];
+		return entry === undefined ? null : JSON.stringify(entry);
+	};
+}
+
+test("normalizeTerminalTitle strips spinner/status prefixes and truncates", () => {
+	assert.equal(normalizeTerminalTitle("\u280b  Fix `login` bug"), "Fix 'login' bug");
+	assert.equal(normalizeTerminalTitle("\u2733 Claude Code"), "Claude Code");
+	assert.equal(normalizeTerminalTitle(""), "");
+	assert.equal(normalizeTerminalTitle(undefined), "");
+	const long = normalizeTerminalTitle("a".repeat(200));
+	assert.equal(Array.from(long).length, 81);
+	assert.ok(long.endsWith("\u2026"));
+});
+
+test("probePane prefers title, falls back to foreground process", async () => {
+	const fake = makeFakeRex({
+		"block:t": { title: { title: "\u03c0 - Clash TUN" } },
+		"block:z": {
+			title: { title: "" },
+			process: { foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+		},
+		"block:n": {
+			title: { title: "" },
+			process: { foreground: { name: "node", argv0: "pi", cwd: "/Users/x/proj" } },
+		},
+	});
+	assert.deepEqual(await probePane("block:t", fake), { probed: true, title: "\u03c0 - Clash TUN" });
+	assert.deepEqual(await probePane("block:z", fake), {
+		probed: true,
+		program: "zsh",
+		cwd: "Codes",
+		isShell: true,
+	});
+	assert.deepEqual(await probePane("block:n", fake), {
+		probed: true,
+		program: "pi",
+		cwd: "proj",
+		isShell: false,
+	});
+	assert.deepEqual(await probePane("block:missing", fake), { probed: false });
+});
+
+test("enrichInspectWithBlockInfo skips the current block and honors maxProbes", async () => {
+	const calls = [];
+	const fake = makeFakeRex(
+		{
+			"block:b2": { title: { title: "other task" } },
+			"block:b3": { title: { title: "third" } },
+		},
+		calls,
+	);
+	const win = {
+		windowId: "window:w1",
+		label: "Window 1",
+		blockIds: ["block:b1", "block:b2", "block:b3"],
+		blocks: [
+			{ blockId: "block:b1", label: "shell" },
+			{ blockId: "block:b2", label: "shell" },
+			{ blockId: "block:b3", label: "shell" },
+		],
+		blockCount: 3,
+	};
+	const inspect = { sessionId: "session:s1", sessionLabel: "x", windows: [win], currentWindow: win };
+	const enriched = await enrichInspectWithBlockInfo(inspect, fake, {
+		maxProbes: 1,
+		currentBlockId: "block:b1",
+	});
+	assert.equal(calls.some((a) => a.includes("block:b1")), false);
+	const blocks = enriched.windows[0].blocks;
+	assert.equal(blocks[0].isSelf, true);
+	assert.equal(blocks[1].info.title, "other task");
+	assert.equal(blocks[2].skipped, true);
+	assert.equal(enriched.currentWindow.windowId, "window:w1");
+	assert.equal(inspect.windows[0].blocks[1].info, undefined);
+});
+
+test("describePane formats each case", () => {
+	assert.equal(describePane({ blockId: "b", label: "", isSelf: true }), "this conversation (you)");
+	assert.equal(describePane({ blockId: "b", label: "shell", info: { probed: true, title: "hi" } }), '"hi"');
+	assert.equal(
+		describePane({
+			blockId: "b",
+			label: "",
+			info: { probed: true, program: "zsh", cwd: "Codes", isShell: true },
+		}),
+		"idle shell (zsh, in Codes)",
+	);
+	assert.equal(
+		describePane({
+			blockId: "b",
+			label: "",
+			info: { probed: true, program: "vim", cwd: "src", isShell: false },
+		}),
+		"vim (in src)",
+	);
+	assert.equal(describePane({ blockId: "b", label: "", skipped: true }), "(not inspected)");
+	assert.equal(describePane({ blockId: "b", label: "" }), "(no info)");
+});
+
+test("buildNamingInstructions renders the enriched session layout", async () => {
+	const fake = makeFakeRex({
+		"block:b2": { title: { title: "\u03c0 - Clash TUN \u6a21\u5f0f\u4e0b rex \u65e0\u6cd5\u767b\u5f55 Tailscale - Codes" } },
+		"block:b3": {
+			title: { title: "" },
+			process: { foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+		},
+	});
+	const windows = [
+		{
+			windowId: "window:w1",
+			label: "pi\u81ea\u52a8\u5316",
+			blockIds: ["block:b1"],
+			blocks: [{ blockId: "block:b1", label: "shell" }],
+			blockCount: 1,
+		},
+		{
+			windowId: "window:w2",
+			label: "Window b355c147",
+			blockIds: ["block:b2"],
+			blocks: [{ blockId: "block:b2", label: "shell" }],
+			blockCount: 1,
+		},
+		{
+			windowId: "window:w3",
+			label: "Window 497b1c3e",
+			blockIds: ["block:b3"],
+			blocks: [{ blockId: "block:b3", label: "shell" }],
+			blockCount: 1,
+		},
+	];
+	const inspect = { sessionId: "session:s1", sessionLabel: "x", windows, currentWindow: windows[0] };
+	const enriched = await enrichInspectWithBlockInfo(inspect, fake, { currentBlockId: "block:b1" });
+	const text = buildNamingInstructions(enriched, "auto-managed", "auto-managed");
+	assert.match(text, /3 tabs/);
+	assert.match(text, /1 pane\)/);
+	assert.match(text, /Tab `pi\u81ea\u52a8\u5316` \(current tab\):\n {2}- this conversation \(you\)/);
+	assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
+	assert.match(text, /idle shell \(zsh, in Codes\)/);
+	assert.match(text, /pass `sessionLabel` in the same/);
+
+	const single = buildNamingInstructions(
+		{ sessionId: "s", sessionLabel: "x", windows: [windows[0]], currentWindow: windows[0] },
+		"auto-managed",
+		"auto-managed",
+	);
+	assert.match(single, /1 tab[;)]/);
 });
 
 test("detectRexCreateCommand matches rex new / window new without false positives", () => {

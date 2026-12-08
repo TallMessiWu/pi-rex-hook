@@ -51,11 +51,28 @@ export interface RexSessionInfo {
 	label: string;
 }
 
+export interface RexPaneInfo {
+	probed: boolean;
+	title?: string;
+	program?: string;
+	cwd?: string;
+	isShell?: boolean;
+}
+
+export interface RexBlockInfo {
+	blockId: string;
+	label: string;
+	isSelf?: boolean;
+	skipped?: boolean;
+	info?: RexPaneInfo | null;
+}
+
 export interface RexWindowInfo {
 	windowId: string;
 	label: string;
 	blockIds: string[];
 	blockCount: number;
+	blocks?: RexBlockInfo[];
 }
 
 export interface RexInspectState {
@@ -164,18 +181,24 @@ export function parseSessionInspect(
 				if (typeof win.window_id !== "string" || !win.window_id) continue;
 
 				const blockIds: string[] = [];
+				const blocks: RexBlockInfo[] = [];
 				if (Array.isArray(win.layers)) {
 					for (const layer of win.layers) {
 						if (!layer || typeof layer !== "object") continue;
-						const blocks = (layer as { blocks?: unknown }).blocks;
-						if (!Array.isArray(blocks)) continue;
-						for (const block of blocks) {
+						const layerBlocks = (layer as { blocks?: unknown }).blocks;
+						if (!Array.isArray(layerBlocks)) continue;
+						for (const block of layerBlocks) {
 							if (
 								block &&
 								typeof block === "object" &&
 								typeof (block as { block_id?: unknown }).block_id === "string"
 							) {
-								blockIds.push((block as { block_id: string }).block_id);
+								const b = block as { block_id: string; label?: unknown };
+								blockIds.push(b.block_id);
+								blocks.push({
+									blockId: b.block_id,
+									label: typeof b.label === "string" ? b.label.trim() : "",
+								});
 							}
 						}
 					}
@@ -185,6 +208,7 @@ export function parseSessionInspect(
 					windowId: win.window_id,
 					label: typeof win.label === "string" ? win.label.trim() : "",
 					blockIds,
+					blocks,
 					blockCount: blockIds.length,
 				});
 			}
@@ -210,6 +234,161 @@ export function parseSessionInspect(
 	} catch {
 		return null;
 	}
+}
+
+type ExecRex = (args: string[]) => Promise<string | null>;
+
+const SHELL_PROGRAMS = new Set(["zsh", "bash", "fish", "sh", "nu", "pwsh", "login"]);
+const TITLE_MAX_LEN = 80;
+const MAX_LAYOUT_PANES = 16;
+
+/**
+ * Clean a terminal title for prompt use: drop spinner / status glyph prefixes,
+ * backticks, extra whitespace, and cap the length.
+ */
+export function normalizeTerminalTitle(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	let s = raw.replace(/[\u2800-\u28FF]/g, " ");
+	s = s.replace(/[\r\n]+/g, " ").replace(/`/g, "'");
+	s = s.replace(/^[\s✳✶✻✽·•●○◐◓◑◒*]+/, "");
+	s = s.replace(/\s+/g, " ").trim();
+	if (!s) return "";
+	const chars = Array.from(s);
+	if (chars.length > TITLE_MAX_LEN) {
+		s = `${chars.slice(0, TITLE_MAX_LEN).join("").trimEnd()}…`;
+	}
+	return s;
+}
+
+function parseJsonSafe(raw: string | null): any {
+	if (!raw) return null;
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Probe a single pane: prefer its terminal title, otherwise its foreground process.
+ * Never throws.
+ */
+export async function probePane(blockId: string, execRex: ExecRex = runRex): Promise<RexPaneInfo> {
+	try {
+		const titleData = parseJsonSafe(await execRex(["block", "call", "-b", blockId, "title"]));
+		const title = normalizeTerminalTitle(titleData?.title);
+		if (title) return { probed: true, title };
+
+		const procData = parseJsonSafe(await execRex(["block", "call", "-b", blockId, "process"]));
+		const fg = procData?.foreground;
+		if (!fg || typeof fg !== "object") return { probed: false };
+
+		let program = "";
+		if (typeof fg.argv0 === "string" && fg.argv0.trim()) {
+			program = path.basename(fg.argv0.trim()).replace(/^-/, "");
+		}
+		if (!program && typeof fg.name === "string") program = fg.name.trim();
+		if (!program) return { probed: false };
+
+		const cwd = typeof fg.cwd === "string" && fg.cwd ? path.basename(fg.cwd) : "";
+		return { probed: true, program, cwd, isShell: SHELL_PROGRAMS.has(program) };
+	} catch {
+		return { probed: false };
+	}
+}
+
+/**
+ * Return a NEW inspect object whose windows carry `blocks` annotated with
+ * per-pane info (title / foreground program). The current pane is never probed.
+ */
+export async function enrichInspectWithBlockInfo(
+	inspect: RexInspectState | null,
+	execRex: ExecRex = runRex,
+	options: { maxProbes?: number; currentBlockId?: string } = {},
+): Promise<RexInspectState | null> {
+	if (!inspect) return null;
+	const maxProbes = options.maxProbes ?? 16;
+	const currentBlockId = options.currentBlockId ?? getCurrentBlockId();
+
+	let probeBudget = maxProbes;
+	const windows: RexWindowInfo[] = await Promise.all(
+		inspect.windows.map(async (w) => {
+			const baseBlocks: RexBlockInfo[] =
+				w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
+			const blocks = await Promise.all(
+				baseBlocks.map(async (b): Promise<RexBlockInfo> => {
+					if (currentBlockId && b.blockId === currentBlockId) {
+						return { ...b, isSelf: true };
+					}
+					if (probeBudget <= 0) {
+						return { ...b, info: null, skipped: true };
+					}
+					probeBudget -= 1;
+					return { ...b, info: await probePane(b.blockId, execRex) };
+				}),
+			);
+			return { ...w, blocks };
+		}),
+	);
+
+	const currentWindow = inspect.currentWindow
+		? (windows.find((w) => w.windowId === inspect.currentWindow?.windowId) ?? null)
+		: null;
+	return { ...inspect, windows, currentWindow };
+}
+
+/** Describe one pane for the naming prompt. */
+export function describePane(block: RexBlockInfo): string {
+	if (block.isSelf) return "this conversation (you)";
+	const label = (block.label || "").trim();
+	const prefix =
+		label && !/^shell$/i.test(label) && !isBuiltinWindowPlaceholder(label) ? `\`${label}\` — ` : "";
+	const info = block.info;
+	if (info?.title) return `${prefix}"${info.title}"`;
+	if (info?.program) {
+		if (info.isShell) {
+			return `${prefix}idle shell (${info.program}${info.cwd ? `, in ${info.cwd}` : ""})`;
+		}
+		return `${prefix}${info.program}${info.cwd ? ` (in ${info.cwd})` : ""}`;
+	}
+	if (block.skipped) return `${prefix}(not inspected)`;
+	return `${prefix}(no info)`;
+}
+
+function windowBlocksForLayout(w: RexWindowInfo): RexBlockInfo[] {
+	return w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
+}
+
+function buildLayoutLines(inspect: RexInspectState): string[] {
+	const currentId = inspect.currentWindow?.windowId ?? null;
+	const ordered = [
+		...inspect.windows.filter((w) => w.windowId === currentId),
+		...inspect.windows.filter((w) => w.windowId !== currentId),
+	];
+	const lines: string[] = [
+		"Session layout (tab → panes; pane info = terminal title or foreground program):",
+	];
+	let rendered = 0;
+	let total = 0;
+	for (const w of ordered) total += windowBlocksForLayout(w).length;
+	for (const w of ordered) {
+		const isCurrent = w.windowId === currentId;
+		const tag = isCurrent
+			? " (current tab)"
+			: isBuiltinWindowPlaceholder(w.label)
+				? " (default name)"
+				: "";
+		lines.push(`- Tab \`${w.label || "(empty)"}\`${tag}:`);
+		for (const b of windowBlocksForLayout(w)) {
+			if (rendered >= MAX_LAYOUT_PANES) break;
+			lines.push(`  - ${describePane(b)}`);
+			rendered += 1;
+		}
+	}
+	if (total > rendered) {
+		lines.push(`  - … (+${total - rendered} more panes)`);
+	}
+	return lines;
 }
 
 async function inspectRexSession(sessionId?: string): Promise<RexInspectState | null> {
@@ -876,32 +1055,21 @@ export function buildNamingInstructions(
 	const currentWin = inspect.currentWindow;
 	const windowDisplay = currentWin?.label ? `\`${currentWin.label}\`` : "(empty)";
 
-	const otherWindows = currentWin
-		? inspect.windows.filter((w) => w.windowId !== currentWin.windowId)
-		: [];
-	const namedOtherTabs = otherWindows
-		.map((w) => w.label)
-		.filter((lbl) => lbl && !isBuiltinWindowPlaceholder(lbl));
-
 	const lines: string[] = ["## Rex Session & Tab Naming Policy"];
 
-	const sessionMetaParts: string[] = [formatModeLabel(sessionMode)];
-	if (inspect.windows.length > 1) {
-		sessionMetaParts.push(`${inspect.windows.length} tabs in session`);
-	}
+	const tabCount = inspect.windows.length;
+	const sessionMetaParts: string[] = [
+		formatModeLabel(sessionMode),
+		`${tabCount} ${tabCount === 1 ? "tab" : "tabs"}`,
+	];
 	lines.push(`Current Rex session label: ${sessionDisplay} (${sessionMetaParts.join("; ")}).`);
 
-	if (namedOtherTabs.length > 0) {
-		lines.push(
-			`Other named tabs in this Rex session: ${namedOtherTabs.map((t) => `\`${t}\``).join(", ")}.`,
-		);
-	}
-
 	if (currentWin && windowMode) {
-		const winMetaParts: string[] = [formatModeLabel(windowMode)];
-		if (currentWin.blockCount > 1) {
-			winMetaParts.push(`${currentWin.blockCount} panes/splits in this tab`);
-		}
+		const paneCount = currentWin.blockCount;
+		const winMetaParts: string[] = [
+			formatModeLabel(windowMode),
+			`${paneCount} ${paneCount === 1 ? "pane" : "panes"}`,
+		];
 		lines.push(`Current Rex tab (window) label: ${windowDisplay} (${winMetaParts.join("; ")}).`);
 	}
 
@@ -914,6 +1082,8 @@ export function buildNamingInstructions(
 		);
 		return lines.join("\n");
 	}
+
+	lines.push(...buildLayoutLines(inspect));
 
 	lines.push(
 		"- Always prefer calling the `rex_rename` tool (pass `sessionLabel`, `windowLabel`, or both in one call) instead of running `rex session rename` / `rex window rename` in shell, before loading `/skill:rex`.",
@@ -948,15 +1118,17 @@ export function buildNamingInstructions(
 
 	if (currentWin && windowMode !== "manual-locked") {
 		lines.push(
-			"- Tab naming (`windowLabel`): reflect the specific task in this tab (e.g. `PR44363检视`). Keep it while continuing the same task; update it if this tab clearly pivots. If this tab has multiple panes/splits (`blockCount > 1`) working on sibling subtasks and the current auto-managed tab label is too narrow (covers only one pane/ID), generalize the tab label to their shared theme instead of replacing it with another single-pane ID.",
+			"- Tab naming (`windowLabel`): the tab label names the group of panes in the current tab. With one pane, reflect this conversation's task. With several panes, synthesize one concise label for the shared theme of all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info. Keep it while the work continues; update it when the tab clearly pivots.",
 		);
 	}
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): capture the core, stable topic of the session (e.g. `PR检视`), not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`). In a single-tab session, match the topic (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视`) — do NOT overwrite it with only the new tab's narrow ID.",
+			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: whenever you rename the current tab for a new topic, pass `sessionLabel` in the same `rex_rename` call. With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
 		);
 	}
+
+	lines.push("- You can only rename the current tab and the session; never rename other tabs.");
 
 	lines.push(
 		"- Language & style: match the user's language. Prefer the shortest clear label without padding or filler words, while allowing longer labels when specific identifiers or qualifiers are genuinely needed for clarity. For Chinese conversations, use a concise Chinese/mixed topic phrase (e.g. `PR检视`, `排查PDF乱码`, `PR44363检视`); for English conversations, use concise lowercase words joined by hyphens, typically 2-4 words (e.g. `pr-review`, `fix-login-redirect`). No quotes or trailing punctuation.",
@@ -1243,9 +1415,10 @@ export default function (pi: ExtensionAPI) {
 			liveSessionIds: liveSessionIds ? new Set(liveSessionIds) : lastKnownLiveSessionIds ? new Set(lastKnownLiveSessionIds) : null,
 			windowIds: new Set(state.inspect.windows.map((w) => w.windowId)),
 		};
+		const enriched = (await enrichInspectWithBlockInfo(state.inspect)) ?? state.inspect;
 		event.systemPromptOptions.sections.rex = [
 			state.baseContext,
-			buildNamingInstructions(state.inspect, state.sessionMode, state.windowMode),
+			buildNamingInstructions(enriched, state.sessionMode, state.windowMode),
 		].join("\n\n");
 	});
 
