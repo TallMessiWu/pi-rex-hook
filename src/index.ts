@@ -211,10 +211,17 @@ export function parseSessionInspect(
 	}
 }
 
-async function inspectRexState(): Promise<RexInspectState | null> {
-	const out = await runRex(["session", "inspect", "--json"]);
+async function inspectRexSession(sessionId?: string): Promise<RexInspectState | null> {
+	const args = sessionId
+		? ["session", "inspect", sessionId, "--json"]
+		: ["session", "inspect", "--json"];
+	const out = await runRex(args);
 	if (!out) return null;
-	return parseSessionInspect(out);
+	return parseSessionInspect(out, sessionId ? "" : getCurrentBlockId());
+}
+
+async function inspectRexState(): Promise<RexInspectState | null> {
+	return inspectRexSession();
 }
 
 async function listLiveSessionIds(): Promise<Set<string> | null> {
@@ -428,22 +435,50 @@ export function resolveOwnership(
 	);
 }
 
-export function extractRenameEvidenceFromMessages(messages: unknown[]): {
-	sessionRenamed: boolean;
-	windowRenamed: boolean;
+const REX_GLOBAL_FLAGS =
+	"(?:\\s+(?:(?:-[SCs]|--(?:server|client|session|timeout|color))(?:=\\S+|\\s+\\S+)|-v+|--verbose|--autostart(?:=\\S+)?))*";
+const SESSION_CREATE_RE = new RegExp(`\\brex${REX_GLOBAL_FLAGS}\\s+(?:session\\s+)?new(?=\\s|$)`);
+const WINDOW_CREATE_RE = new RegExp(`\\brex${REX_GLOBAL_FLAGS}\\s+window\\s+new(?=\\s|$)`);
+
+export function detectRexCreateCommand(commandText: string): {
+	sessionCreated: boolean;
+	windowCreated: boolean;
 } {
-	let sessionRenamed = false;
-	let windowRenamed = false;
-
-	const scanText = (text: string) => {
-		if (!sessionRenamed && /\brex\b[^\n]*\bsession\s+rename\b/.test(text)) {
-			sessionRenamed = true;
-		}
-		if (!windowRenamed && /\brex\b[^\n]*\bwindow\s+rename\b/.test(text)) {
-			windowRenamed = true;
-		}
+	if (!commandText) return { sessionCreated: false, windowCreated: false };
+	return {
+		sessionCreated: SESSION_CREATE_RE.test(commandText),
+		windowCreated: WINDOW_CREATE_RE.test(commandText),
 	};
+}
 
+export function extractTargetSessionFromCommand(commandText: string): string | null {
+	if (!commandText) return null;
+	const match = commandText.match(/(?:^|\s)(?:-s|--session)(?:=|\s+)['"]?(session:[a-zA-Z0-9-]+)['"]?/);
+	return match ? match[1] : null;
+}
+
+export function extractCreatedIdsFromOutput(text: string): {
+	sessionIds: string[];
+	windowIds: string[];
+} {
+	const sessionIds = new Set<string>();
+	const windowIds = new Set<string>();
+	if (!text) return { sessionIds: [], windowIds: [] };
+
+	for (const match of text.matchAll(/\bsession:[0-9a-f-]{8,}\b/gi)) {
+		sessionIds.add(match[0]);
+	}
+	for (const match of text.matchAll(/\bwindow:[0-9a-f-]{8,}\b/gi)) {
+		windowIds.add(match[0]);
+	}
+
+	return {
+		sessionIds: [...sessionIds],
+		windowIds: [...windowIds],
+	};
+}
+
+function scanAssistantMessages(messages: unknown[], scanText: (text: string) => void): void {
 	for (const msg of messages) {
 		if (!msg || typeof msg !== "object") continue;
 		const m = msg as { role?: unknown; content?: unknown };
@@ -472,8 +507,129 @@ export function extractRenameEvidenceFromMessages(messages: unknown[]): {
 			}
 		}
 	}
+}
+
+export function extractRenameEvidenceFromMessages(messages: unknown[]): {
+	sessionRenamed: boolean;
+	windowRenamed: boolean;
+} {
+	let sessionRenamed = false;
+	let windowRenamed = false;
+
+	scanAssistantMessages(messages, (text) => {
+		if (!sessionRenamed && /\brex\b[^\n]*\bsession\s+rename\b/.test(text)) {
+			sessionRenamed = true;
+		}
+		if (!windowRenamed && /\brex\b[^\n]*\bwindow\s+rename\b/.test(text)) {
+			windowRenamed = true;
+		}
+	});
 
 	return { sessionRenamed, windowRenamed };
+}
+
+export function extractCreateEvidenceFromMessages(messages: unknown[]): {
+	sessionCreated: boolean;
+	windowCreated: boolean;
+	targetSessionIds: string[];
+} {
+	let sessionCreated = false;
+	let windowCreated = false;
+	const targetSessionIds = new Set<string>();
+
+	scanAssistantMessages(messages, (text) => {
+		const flags = detectRexCreateCommand(text);
+		if (flags.sessionCreated) sessionCreated = true;
+		if (flags.windowCreated) {
+			windowCreated = true;
+			const sid = extractTargetSessionFromCommand(text);
+			if (sid) targetSessionIds.add(sid);
+		}
+	});
+
+	return { sessionCreated, windowCreated, targetSessionIds: [...targetSessionIds] };
+}
+
+export async function registerAutoManagedCreatedTargets(
+	params: {
+		createdSessionIds?: Iterable<string>;
+		createdWindows?: Array<{ windowId: string; sessionId: string; label: string }>;
+	},
+	deps: {
+		inspectSession?: (sessionId: string) => Promise<RexInspectState | null>;
+		storePath?: string;
+		server?: string;
+		now?: () => number;
+	} = {},
+): Promise<{ registeredSessionIds: string[]; registeredWindowIds: string[] }> {
+	const storePath = deps.storePath ?? getStorePath();
+	const server = deps.server ?? getCurrentServer();
+	const now = deps.now ?? (() => Date.now());
+	const inspectSession = deps.inspectSession ?? ((sid: string) => inspectRexSession(sid));
+
+	const store = loadStore(storePath);
+	const registeredSessionIds: string[] = [];
+	const registeredWindowIds: string[] = [];
+	let dirty = false;
+
+	const uniqueSessionIds = new Set(params.createdSessionIds ?? []);
+	for (const sid of uniqueSessionIds) {
+		if (!sid) continue;
+		const inspected = await inspectSession(sid);
+		if (!inspected) continue;
+
+		if (
+			!store[sid] &&
+			inspected.sessionLabel &&
+			!isBuiltinPlaceholder(inspected.sessionLabel)
+		) {
+			store[sid] = {
+				kind: "session",
+				autoLabel: inspected.sessionLabel,
+				locked: false,
+				server,
+				updatedAt: now(),
+			};
+			registeredSessionIds.push(sid);
+			dirty = true;
+		}
+
+		for (const win of inspected.windows) {
+			if (!win.windowId || store[win.windowId]) continue;
+			if (!win.label || isBuiltinWindowPlaceholder(win.label)) continue;
+			store[win.windowId] = {
+				kind: "window",
+				sessionId: sid,
+				autoLabel: win.label,
+				locked: false,
+				server,
+				updatedAt: now(),
+			};
+			registeredWindowIds.push(win.windowId);
+			dirty = true;
+		}
+	}
+
+	for (const win of params.createdWindows ?? []) {
+		if (!win.windowId || !win.sessionId || store[win.windowId]) continue;
+		if (!win.label || isBuiltinWindowPlaceholder(win.label)) continue;
+		store[win.windowId] = {
+			kind: "window",
+			sessionId: win.sessionId,
+			autoLabel: win.label,
+			locked: false,
+			server,
+			updatedAt: now(),
+		};
+		registeredWindowIds.push(win.windowId);
+		dirty = true;
+	}
+
+	if (dirty) {
+		saveStore(store, storePath);
+	}
+
+	return { registeredSessionIds, registeredWindowIds };
 }
 
 export async function performProtectedRename(
@@ -797,13 +953,102 @@ const rexRenameParameters = {
 export default function (pi: ExtensionAPI) {
 	let cachedBaseContext: string | null | undefined = undefined;
 	let lastKnownInspect: RexInspectState | null = null;
+	let lastKnownLiveSessionIds: Set<string> | null = null;
 	let lastSessionMode: OwnershipMode | null = null;
 	let lastWindowMode: OwnershipMode | null = null;
 	let turnStartSnapshot: {
 		inspect: RexInspectState;
 		sessionMode: OwnershipMode;
 		windowMode: OwnershipMode | null;
+		liveSessionIds: Set<string> | null;
+		windowIds: Set<string>;
 	} | null = null;
+
+	function extractToolResultText(content: unknown): string {
+		if (typeof content === "string") return content;
+		if (!Array.isArray(content)) return "";
+		const parts: string[] = [];
+		for (const item of content) {
+			if (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string") {
+				parts.push((item as { text: string }).text);
+			}
+		}
+		return parts.join("\n");
+	}
+
+	async function trackCreatedTargets(opts: {
+		sessionCreated: boolean;
+		windowCreated: boolean;
+		prevLiveSessionIds: Set<string> | null;
+		prevInspect: RexInspectState | null;
+		liveInspect?: RexInspectState | null;
+		outputText?: string;
+		targetSessionIds?: string[];
+	}): Promise<void> {
+		const outputIds = extractCreatedIdsFromOutput(opts.outputText ?? "");
+		const createdSessionIds = new Set<string>();
+		const createdWindows: Array<{ windowId: string; sessionId: string; label: string }> = [];
+
+		if (opts.sessionCreated) {
+			for (const sid of outputIds.sessionIds) {
+				createdSessionIds.add(sid);
+			}
+			const liveSessionIds = await listLiveSessionIds();
+			if (liveSessionIds) {
+				if (opts.prevLiveSessionIds) {
+					for (const sid of liveSessionIds) {
+						if (!opts.prevLiveSessionIds.has(sid)) {
+							createdSessionIds.add(sid);
+						}
+					}
+				}
+				lastKnownLiveSessionIds = liveSessionIds;
+			}
+		}
+
+		if (opts.windowCreated) {
+			const live = opts.liveInspect ?? (await inspectRexState());
+			if (live) {
+				const prevWinIds = new Set((opts.prevInspect?.windows ?? []).map((w) => w.windowId));
+				for (const win of live.windows) {
+					if (!prevWinIds.has(win.windowId)) {
+						createdWindows.push({
+							windowId: win.windowId,
+							sessionId: live.sessionId,
+							label: win.label,
+						});
+					}
+				}
+				lastKnownInspect = live;
+			}
+
+			// Handle `rex window new -s <other-session>` when target session differs from current session.
+			const currentSid = live?.sessionId ?? opts.prevInspect?.sessionId;
+			const extraTargetSessions = new Set(opts.targetSessionIds ?? []);
+			const outputWindowIdSet = new Set(outputIds.windowIds);
+			for (const sid of extraTargetSessions) {
+				if (!sid || sid === currentSid || createdSessionIds.has(sid)) continue;
+				const targetInspect = await inspectRexSession(sid);
+				if (!targetInspect) continue;
+				for (const win of targetInspect.windows) {
+					if (outputWindowIdSet.size === 0 || outputWindowIdSet.has(win.windowId)) {
+						createdWindows.push({
+							windowId: win.windowId,
+							sessionId: sid,
+							label: win.label,
+						});
+					}
+				}
+			}
+		}
+
+		if (createdSessionIds.size > 0 || createdWindows.length > 0) {
+			await registerAutoManagedCreatedTargets({
+				createdSessionIds,
+				createdWindows,
+			});
+		}
+	}
 
 	async function getBaseContext(): Promise<string | null> {
 		if (cachedBaseContext !== undefined) return cachedBaseContext;
@@ -933,7 +1178,10 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async () => {
 		if (!isInRex()) return;
-		const state = await syncState();
+		const [state, liveSessionIds] = await Promise.all([syncState(), listLiveSessionIds()]);
+		if (liveSessionIds) {
+			lastKnownLiveSessionIds = liveSessionIds;
+		}
 		if (state) {
 			void pruneClosedEntries(state.inspect);
 		}
@@ -941,12 +1189,17 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("before_agent_start", async (event) => {
 		if (!isInRex()) return;
-		const state = await syncState();
+		const [state, liveSessionIds] = await Promise.all([syncState(), listLiveSessionIds()]);
+		if (liveSessionIds) {
+			lastKnownLiveSessionIds = liveSessionIds;
+		}
 		if (!state) return;
 		turnStartSnapshot = {
 			inspect: state.inspect,
 			sessionMode: state.sessionMode,
 			windowMode: state.windowMode,
+			liveSessionIds: liveSessionIds ? new Set(liveSessionIds) : lastKnownLiveSessionIds ? new Set(lastKnownLiveSessionIds) : null,
+			windowIds: new Set(state.inspect.windows.map((w) => w.windowId)),
 		};
 		event.systemPromptOptions.sections.rex = [
 			state.baseContext,
@@ -954,7 +1207,8 @@ export default function (pi: ExtensionAPI) {
 		].join("\n\n");
 	});
 
-	// Fallback tracker for direct shell / codemode calls to `rex session rename` or `rex window rename`.
+	// Fallback tracker for direct shell / codemode calls to `rex session/window rename`
+	// and `rex [session] new` / `rex window new`.
 	pi.on("tool_result", async (event) => {
 		if (!isInRex() || event.isError) return;
 		let snippet = "";
@@ -968,18 +1222,36 @@ export default function (pi: ExtensionAPI) {
 
 		const checkSession = /\brex\b[\s\S]*\bsession\s+rename\b/.test(snippet);
 		const checkWindow = /\brex\b[\s\S]*\bwindow\s+rename\b/.test(snippet);
-		if (!checkSession && !checkWindow) return;
+		const createFlags = detectRexCreateCommand(snippet);
+		if (!checkSession && !checkWindow && !createFlags.sessionCreated && !createFlags.windowCreated) {
+			return;
+		}
 
-		const live = await inspectRexState();
-		if (!live) return;
-		recordExternalShellRename(live, lastKnownInspect, lastSessionMode, lastWindowMode, {
-			checkSession,
-			checkWindow,
-		});
+		if (checkSession || checkWindow) {
+			const live = await inspectRexState();
+			if (live) {
+				recordExternalShellRename(live, lastKnownInspect, lastSessionMode, lastWindowMode, {
+					checkSession,
+					checkWindow,
+				});
+			}
+		}
+
+		if (createFlags.sessionCreated || createFlags.windowCreated) {
+			const targetSid = extractTargetSessionFromCommand(snippet);
+			await trackCreatedTargets({
+				sessionCreated: createFlags.sessionCreated,
+				windowCreated: createFlags.windowCreated,
+				prevLiveSessionIds: lastKnownLiveSessionIds,
+				prevInspect: lastKnownInspect,
+				outputText: extractToolResultText((event as { content?: unknown }).content),
+				targetSessionIds: targetSid ? [targetSid] : [],
+			});
+		}
 	});
 
 	// Fallback reconciliation for ACP / provider-native shell tools (e.g. Antigravity run_command)
-	// that execute `rex session/window rename` without firing Pi's `tool_result` event.
+	// that execute `rex session/window rename` or `rex new`/`rex window new` without firing Pi's `tool_result` event.
 	pi.on("agent_end", async (event) => {
 		if (!isInRex() || !turnStartSnapshot) return;
 		const snapshot = turnStartSnapshot;
@@ -988,9 +1260,9 @@ export default function (pi: ExtensionAPI) {
 		const live = await inspectRexState();
 		if (!live) return;
 
-		const evidence = extractRenameEvidenceFromMessages(
-			Array.isArray(event.messages) ? event.messages : [],
-		);
+		const messages = Array.isArray(event.messages) ? event.messages : [];
+		const evidence = extractRenameEvidenceFromMessages(messages);
+		const createEvidence = extractCreateEvidenceFromMessages(messages);
 
 		const sessionChanged =
 			Boolean(live.sessionLabel) && live.sessionLabel !== snapshot.inspect.sessionLabel;
@@ -1020,6 +1292,17 @@ export default function (pi: ExtensionAPI) {
 					checkWindow: shouldRecordWindow,
 				},
 			);
+		}
+
+		if (createEvidence.sessionCreated || createEvidence.windowCreated) {
+			await trackCreatedTargets({
+				sessionCreated: createEvidence.sessionCreated,
+				windowCreated: createEvidence.windowCreated,
+				prevLiveSessionIds: snapshot.liveSessionIds,
+				prevInspect: snapshot.inspect,
+				liveInspect: live,
+				targetSessionIds: createEvidence.targetSessionIds,
+			});
 		}
 	});
 

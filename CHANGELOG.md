@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Added automatic ownership tracking for newly created Rex sessions and tabs (`rex new`, `rex session new`, `rex window new`) in both `tool_result` (Pi `bash`/`codemode`) and `agent_end` (ACP / provider-native shell calls) so agent-spawned sessions/tabs with initial names are registered as `auto-managed` instead of `inspect-first`, without overwriting existing or user-locked entries.
+
 ## 0.2.0
 
 - Added dedicated `rex_rename` tool (with hard code-level guard against overwriting user-locked labels) so renames are persisted immediately across all providers including `antigravity-acp` and parallel tabs.

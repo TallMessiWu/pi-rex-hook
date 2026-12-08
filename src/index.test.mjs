@@ -5,6 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import {
 	buildNamingInstructions,
+	detectRexCreateCommand,
+	extractCreateEvidenceFromMessages,
+	extractCreatedIdsFromOutput,
 	extractRenameEvidenceFromMessages,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
@@ -12,6 +15,7 @@ import {
 	parseSessionInspect,
 	performProtectedRename,
 	pruneStoreEntries,
+	registerAutoManagedCreatedTargets,
 	resolveOwnership,
 	resolveTargetOwnership,
 	sanitizeLabel,
@@ -391,4 +395,152 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 	);
 	assert.match(bothLockedPrompt, /Do NOT automatically rename either/);
 	assert.doesNotMatch(bothLockedPrompt, /generalize/);
+});
+
+test("detectRexCreateCommand matches rex new / window new without false positives", () => {
+	assert.deepEqual(detectRexCreateCommand("rex new '文档中文化' --window '文档中文化' --json"), {
+		sessionCreated: true,
+		windowCreated: false,
+	});
+	assert.deepEqual(detectRexCreateCommand("rex -v -S local session new work"), {
+		sessionCreated: true,
+		windowCreated: false,
+	});
+	assert.deepEqual(detectRexCreateCommand("rex -s session:abc12345 window new Logs --json"), {
+		sessionCreated: false,
+		windowCreated: true,
+	});
+	assert.deepEqual(detectRexCreateCommand("rex send 'create a new file'"), {
+		sessionCreated: false,
+		windowCreated: false,
+	});
+	assert.deepEqual(detectRexCreateCommand("rex session rename new-feature"), {
+		sessionCreated: false,
+		windowCreated: false,
+	});
+});
+
+test("extractCreatedIdsFromOutput & extractCreateEvidenceFromMessages parse creation traces", () => {
+	const jsonOut = JSON.stringify({
+		session_id: "session:01a253a0-5d4c-7e4c-b9ca-5a127788f063",
+		initial_windows: [{ window_id: "window:01a253a0-5d58-73bd-8fcd-a6c20144e7f9" }],
+	});
+	assert.deepEqual(extractCreatedIdsFromOutput(jsonOut), {
+		sessionIds: ["session:01a253a0-5d4c-7e4c-b9ca-5a127788f063"],
+		windowIds: ["window:01a253a0-5d58-73bd-8fcd-a6c20144e7f9"],
+	});
+
+	const messages = [
+		{
+			role: "assistant",
+			content: [
+				{
+					type: "thinking",
+					thinking:
+						"[Antigravity tool: rex new '文档中文化' -c /tmp --window '文档中文化' --json -- pi]",
+				},
+				{
+					type: "thinking",
+					thinking: "[Antigravity tool: rex window new -s session:01a253a0-1111 '日志']",
+				},
+			],
+		},
+	];
+	assert.deepEqual(extractCreateEvidenceFromMessages(messages), {
+		sessionCreated: true,
+		windowCreated: true,
+		targetSessionIds: ["session:01a253a0-1111"],
+	});
+});
+
+test("registerAutoManagedCreatedTargets registers new sessions/tabs as auto-managed without overwriting locks", async () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "pi-rex-hook-create-"));
+	const storePath = path.join(dir, "rex-session-labels.json");
+	const newSid = "session:01a253a0-5d4c-7e4c-b9ca-5a127788f063";
+	const newWid = "window:01a253a0-5d58-73bd-8fcd-a6c20144e7f9";
+	const placeholderWid = "window:01a253a0-5d58-73bd-8fcd-a6c20144e7f0";
+	const lockedSid = "session:01a253a0-0000-7000-8000-000000000099";
+	const extraWid = "window:01a253a0-0000-7000-8000-000000000088";
+
+	try {
+		saveStore(
+			{
+				[lockedSid]: {
+					kind: "session",
+					locked: true,
+					server: "local",
+					updatedAt: Date.now(),
+				},
+			},
+			storePath,
+		);
+
+		const result = await registerAutoManagedCreatedTargets(
+			{
+				createdSessionIds: [newSid, lockedSid],
+				createdWindows: [{ windowId: extraWid, sessionId: "session:cur", label: "日志监控" }],
+			},
+			{
+				storePath,
+				server: "local",
+				inspectSession: async (sid) => {
+					if (sid === newSid) {
+						return {
+							sessionId: newSid,
+							sessionLabel: "文档中文化",
+							windows: [
+								{ windowId: newWid, label: "文档中文化", blockIds: ["b1"], blockCount: 1 },
+								{
+									windowId: placeholderWid,
+									label: "Window 264dc4ae",
+									blockIds: ["b2"],
+									blockCount: 1,
+								},
+							],
+							currentWindow: null,
+						};
+					}
+					if (sid === lockedSid) {
+						return {
+							sessionId: lockedSid,
+							sessionLabel: "用户锁定名",
+							windows: [],
+							currentWindow: null,
+						};
+					}
+					return null;
+				},
+			},
+		);
+
+		assert.deepEqual(result.registeredSessionIds, [newSid]);
+		assert.deepEqual(result.registeredWindowIds, [newWid, extraWid]);
+
+		const store = loadStore(storePath);
+		assert.equal(store[newSid]?.autoLabel, "文档中文化");
+		assert.equal(store[newSid]?.locked, false);
+		assert.equal(store[newWid]?.autoLabel, "文档中文化");
+		assert.equal(store[newWid]?.sessionId, newSid);
+		assert.equal(store[newWid]?.locked, false);
+		assert.equal(store[placeholderWid], undefined);
+		assert.equal(store[lockedSid]?.locked, true);
+		assert.equal(store[extraWid]?.autoLabel, "日志监控");
+		assert.equal(store[extraWid]?.locked, false);
+
+		// Confirm ownership resolves as auto-managed (not inspect-first) for the newly created session/tab.
+		assert.equal(
+			resolveTargetOwnership({ id: newSid, label: "文档中文化", kind: "session" }, storePath, "local"),
+			"auto-managed",
+		);
+		assert.equal(
+			resolveTargetOwnership(
+				{ id: newWid, label: "文档中文化", kind: "window", sessionId: newSid },
+				storePath,
+				"local",
+			),
+			"auto-managed",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
