@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Switched to one-time per-session Rex naming: naming policy and full `Session layout` (with per-pane probing) are injected only until the session/tab naming decision completes (skipping pure greetings on turn 1).
+- Once naming is complete (or when both Rex session and tab are user-locked), subsequent turns skip `enrichInspectWithBlockInfo` completely and emit a compact static `buildCompletedNamingInstructions()` notice to maximize Prompt Cache hits; explicit natural-language rename requests via `rex_rename(..., userRequested: true)` remain supported.
+- Added `isShortGreeting`, `shouldMarkNamingDone`, and `buildCompletedNamingInstructions` exports; `buildNamingInstructions` now accepts `{ conversationName }` and `normalizeTerminalTitle` strips leading `🔔` / `⚠️` prefixes.
+
 ## 0.3.0
 
 - Naming prompt now includes a full Session → Tab → Pane layout: every pane (Rex block) in the session is listed with its terminal title, falling back to its foreground program and working directory (`idle shell (zsh, in Codes)`). The current pane is never probed and is shown as `this conversation (you)`; at most 16 panes are probed/rendered.

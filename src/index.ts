@@ -250,7 +250,7 @@ export function normalizeTerminalTitle(raw: unknown): string {
 	if (typeof raw !== "string") return "";
 	let s = raw.replace(/[\u2800-\u28FF]/g, " ");
 	s = s.replace(/[\r\n]+/g, " ").replace(/`/g, "'");
-	s = s.replace(/^[\s✳✶✻✽·•●○◐◓◑◒*]+/, "");
+	s = s.replace(/^(?:[\s✳✶✻✽·•●○◐◓◑◒*]|🔔|⚠️?)+/u, "");
 	s = s.replace(/\s+/g, " ").trim();
 	if (!s) return "";
 	const chars = Array.from(s);
@@ -258,6 +258,55 @@ export function normalizeTerminalTitle(raw: unknown): string {
 		s = `${chars.slice(0, TITLE_MAX_LEN).join("").trimEnd()}…`;
 	}
 	return s;
+}
+
+const GREETING_RE =
+	/^(?:hi|hello|hey|yo|sup|test|ping|你好|您好|哈喽|嗨|在吗|在么|测试|在不在)[!！?？。.、~\s]*$/i;
+
+/** Return true for empty or pure short greeting inputs that don't identify a task yet. */
+export function isShortGreeting(text: unknown): boolean {
+	if (typeof text !== "string") return true;
+	const trimmed = text.trim();
+	if (!trimmed) return true;
+	return GREETING_RE.test(trimmed);
+}
+
+/** Decide at the end of a turn whether one-time naming is finished for this session. */
+export function shouldMarkNamingDone(params: {
+	sessionMode: OwnershipMode;
+	windowMode: OwnershipMode | null;
+	sessionLabel: string;
+	windowLabel: string;
+	renamedThisSession: boolean;
+	sessionChanged: boolean;
+	windowChanged: boolean;
+	lastUserPrompt: string;
+	namingPromptTurns: number;
+}): boolean {
+	const bothLocked =
+		params.sessionMode === "manual-locked" &&
+		(params.windowMode === null || params.windowMode === "manual-locked");
+	if (bothLocked) return true;
+	if (params.renamedThisSession || params.sessionChanged || params.windowChanged) return true;
+	const turns = params.namingPromptTurns ?? 1;
+	if (isShortGreeting(params.lastUserPrompt) && turns < 2) return false;
+	if (turns >= 2) return true;
+	const sessionDone =
+		params.sessionMode === "manual-locked" || !isBuiltinPlaceholder(params.sessionLabel);
+	const windowDone =
+		params.windowMode === null ||
+		params.windowMode === "manual-locked" ||
+		!isBuiltinWindowPlaceholder(params.windowLabel);
+	return sessionDone && windowDone;
+}
+
+/** Static, cache-friendly naming notice used once one-time naming is complete. */
+export function buildCompletedNamingInstructions(): string {
+	return [
+		"## Rex Session & Tab Naming",
+		"Automatic naming for this conversation is complete. Do NOT automatically rename the Rex session or tab.",
+		"Only call `rex_rename` with `userRequested: true` if the user explicitly asks in natural language to rename them.",
+	].join("\n");
 }
 
 function parseJsonSafe(raw: string | null): any {
@@ -1050,10 +1099,12 @@ export function buildNamingInstructions(
 	inspect: RexInspectState,
 	sessionMode: OwnershipMode,
 	windowMode: OwnershipMode | null,
+	options?: { conversationName?: string },
 ): string {
 	const sessionDisplay = inspect.sessionLabel ? `\`${inspect.sessionLabel}\`` : "(empty)";
 	const currentWin = inspect.currentWindow;
 	const windowDisplay = currentWin?.label ? `\`${currentWin.label}\`` : "(empty)";
+	const conversationName = options?.conversationName?.trim() || "";
 
 	const lines: string[] = ["## Rex Session & Tab Naming Policy"];
 
@@ -1083,6 +1134,10 @@ export function buildNamingInstructions(
 		return lines.join("\n");
 	}
 
+	if (conversationName) {
+		lines.push(`Current Pi conversation name: \`${conversationName}\`.`);
+	}
+
 	lines.push(...buildLayoutLines(inspect));
 
 	lines.push(
@@ -1110,21 +1165,19 @@ export function buildNamingInstructions(
 		);
 	}
 
-	if (sessionMode !== "manual-locked" || (currentWin && windowMode !== "manual-locked")) {
-		lines.push(
-			"- Name unlocked target(s) on the first request that identifies the work, without waiting for the user to ask. Skip greetings or vague questions.",
-		);
-	}
+	lines.push(
+		"- One-time naming: perform this naming decision ONCE on the first request that identifies the work (skip pure greetings). Once done, do NOT re-evaluate or rename on later turns even if the topic drifts, unless the user explicitly asks.",
+	);
 
 	if (currentWin && windowMode !== "manual-locked") {
 		lines.push(
-			"- Tab naming (`windowLabel`): the tab label names the group of panes in the current tab. With one pane, reflect this conversation's task. With several panes, synthesize one concise label for the shared theme of all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info. Keep it while the work continues; update it when the tab clearly pivots.",
+			"- Tab naming (`windowLabel`): the tab label names the group of panes in the current tab. With one pane, reflect this conversation's task. With several panes, synthesize one concise shared theme from all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info.",
 		);
 	}
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: whenever you rename the current tab for a new topic, pass `sessionLabel` in the same `rex_rename` call. With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
+			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: pass `sessionLabel` in the same `rex_rename` call. With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
 		);
 	}
 
@@ -1170,6 +1223,11 @@ export default function (pi: ExtensionAPI) {
 	let lastKnownLiveSessionIds: Set<string> | null = null;
 	let lastSessionMode: OwnershipMode | null = null;
 	let lastWindowMode: OwnershipMode | null = null;
+	let namingDone = false;
+	let namingPromptTurns = 0;
+	let renamedThisSession = false;
+	let injectedNamingThisTurn = false;
+	let lastUserPromptText = "";
 	let turnStartSnapshot: {
 		inspect: RexInspectState;
 		sessionMode: OwnershipMode;
@@ -1380,6 +1438,10 @@ export default function (pi: ExtensionAPI) {
 					inspect: inspectRexState,
 					execRex: runRex,
 				});
+				if (outcome.sessionRenamed || outcome.windowRenamed) {
+					renamedThisSession = true;
+					namingDone = true;
+				}
 				// Refresh cached state after rename so subsequent hooks see latest labels.
 				await syncState();
 				return {
@@ -1391,6 +1453,11 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async () => {
+		namingDone = false;
+		namingPromptTurns = 0;
+		renamedThisSession = false;
+		injectedNamingThisTurn = false;
+		lastUserPromptText = "";
 		if (!isInRex()) return;
 		const [state, liveSessionIds] = await Promise.all([syncState(), listLiveSessionIds()]);
 		if (liveSessionIds) {
@@ -1399,6 +1466,13 @@ export default function (pi: ExtensionAPI) {
 		if (state) {
 			void pruneClosedEntries(state.inspect);
 		}
+	});
+
+	pi.on("input", (event) => {
+		lastUserPromptText =
+			typeof (event as { text?: unknown })?.text === "string"
+				? (event as { text: string }).text.trim()
+				: "";
 	});
 
 	pi.on("before_agent_start", async (event) => {
@@ -1415,11 +1489,41 @@ export default function (pi: ExtensionAPI) {
 			liveSessionIds: liveSessionIds ? new Set(liveSessionIds) : lastKnownLiveSessionIds ? new Set(lastKnownLiveSessionIds) : null,
 			windowIds: new Set(state.inspect.windows.map((w) => w.windowId)),
 		};
+
+		if (namingDone) {
+			event.systemPromptOptions.sections.rex = [
+				state.baseContext,
+				buildCompletedNamingInstructions(),
+			].join("\n\n");
+			injectedNamingThisTurn = false;
+			return;
+		}
+
+		const bothLocked =
+			state.sessionMode === "manual-locked" &&
+			(state.windowMode === null || state.windowMode === "manual-locked");
+		if (bothLocked) {
+			namingDone = true;
+			event.systemPromptOptions.sections.rex = [
+				state.baseContext,
+				buildCompletedNamingInstructions(),
+			].join("\n\n");
+			injectedNamingThisTurn = false;
+			return;
+		}
+
 		const enriched = (await enrichInspectWithBlockInfo(state.inspect)) ?? state.inspect;
+		const convName =
+			typeof (pi as { getSessionName?: () => string | undefined }).getSessionName === "function"
+				? ((pi as { getSessionName: () => string | undefined }).getSessionName() ?? "")
+				: "";
 		event.systemPromptOptions.sections.rex = [
 			state.baseContext,
-			buildNamingInstructions(enriched, state.sessionMode, state.windowMode),
+			buildNamingInstructions(enriched, state.sessionMode, state.windowMode, {
+				conversationName: convName,
+			}),
 		].join("\n\n");
+		injectedNamingThisTurn = true;
 	});
 
 	// Fallback tracker for direct shell / codemode calls to `rex session/window rename`
@@ -1449,6 +1553,8 @@ export default function (pi: ExtensionAPI) {
 					checkSession,
 					checkWindow,
 				});
+				renamedThisSession = true;
+				namingDone = true;
 			}
 		}
 
@@ -1519,6 +1625,26 @@ export default function (pi: ExtensionAPI) {
 				targetSessionIds: createEvidence.targetSessionIds,
 			});
 		}
+
+		if (injectedNamingThisTurn) {
+			injectedNamingThisTurn = false;
+			namingPromptTurns += 1;
+			if (
+				shouldMarkNamingDone({
+					sessionMode: lastSessionMode ?? snapshot.sessionMode,
+					windowMode: lastWindowMode ?? snapshot.windowMode,
+					sessionLabel: live.sessionLabel,
+					windowLabel: live.currentWindow?.label ?? "",
+					renamedThisSession,
+					sessionChanged,
+					windowChanged,
+					lastUserPrompt: lastUserPromptText,
+					namingPromptTurns,
+				})
+			) {
+				namingDone = true;
+			}
+		}
 	});
 
 	function requireRex(ctx: ExtensionContext): boolean {
@@ -1566,6 +1692,9 @@ export default function (pi: ExtensionAPI) {
 				}));
 				lastKnownInspect = live;
 				lastSessionMode = "manual-locked";
+				if (lastWindowMode === null || lastWindowMode === "manual-locked") {
+					namingDone = true;
+				}
 			}
 			ctx.ui.notify(`Rex session 已重命名为「${label}」并锁定（不再自动覆盖）。`, "info");
 		},
@@ -1602,6 +1731,9 @@ export default function (pi: ExtensionAPI) {
 				}));
 				lastKnownInspect = live;
 				lastWindowMode = "manual-locked";
+				if (lastSessionMode === "manual-locked") {
+					namingDone = true;
+				}
 			}
 			ctx.ui.notify(`当前 Rex tab 已重命名为「${label}」并锁定（不再自动覆盖）。`, "info");
 		},

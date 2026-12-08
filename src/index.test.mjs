@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+	buildCompletedNamingInstructions,
 	buildNamingInstructions,
 	describePane,
 	detectRexCreateCommand,
@@ -13,6 +14,7 @@ import {
 	extractRenameEvidenceFromMessages,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
+	isShortGreeting,
 	loadStore,
 	normalizeTerminalTitle,
 	parseSessionInspect,
@@ -24,6 +26,7 @@ import {
 	resolveTargetOwnership,
 	sanitizeLabel,
 	saveStore,
+	shouldMarkNamingDone,
 	stripDefaultNamingParagraph,
 } from "./index.ts";
 
@@ -453,6 +456,8 @@ function makeFakeRex(table, calls = []) {
 test("normalizeTerminalTitle strips spinner/status prefixes and truncates", () => {
 	assert.equal(normalizeTerminalTitle("\u280b  Fix `login` bug"), "Fix 'login' bug");
 	assert.equal(normalizeTerminalTitle("\u2733 Claude Code"), "Claude Code");
+	assert.equal(normalizeTerminalTitle("🔔 ✦ Agy Title"), "✦ Agy Title");
+	assert.equal(normalizeTerminalTitle("⚠️ ✦ Warn Title"), "✦ Warn Title");
 	assert.equal(normalizeTerminalTitle(""), "");
 	assert.equal(normalizeTerminalTitle(undefined), "");
 	const long = normalizeTerminalTitle("a".repeat(200));
@@ -590,8 +595,79 @@ test("buildNamingInstructions renders the enriched session layout", async () => 
 		{ sessionId: "s", sessionLabel: "x", windows: [windows[0]], currentWindow: windows[0] },
 		"auto-managed",
 		"auto-managed",
+		{ conversationName: "Pi 命名优化" },
 	);
 	assert.match(single, /1 tab[;)]/);
+	assert.match(single, /One-time naming/);
+	assert.match(single, /Current Pi conversation name: `Pi 命名优化`/);
+});
+
+test("isShortGreeting, shouldMarkNamingDone, and buildCompletedNamingInstructions", () => {
+	assert.equal(isShortGreeting(""), true);
+	assert.equal(isShortGreeting("你好！"), true);
+	assert.equal(isShortGreeting("hey"), true);
+	assert.equal(isShortGreeting("帮我排查这个问题"), false);
+
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "auto-managed",
+			windowMode: "auto-managed",
+			sessionLabel: "Onboarding",
+			windowLabel: "Window 1234",
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "你好",
+			namingPromptTurns: 1,
+		}),
+		false,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "auto-managed",
+			windowMode: "auto-managed",
+			sessionLabel: "Onboarding",
+			windowLabel: "Window 1234",
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "你好",
+			namingPromptTurns: 2,
+		}),
+		true,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "auto-managed",
+			windowMode: "auto-managed",
+			sessionLabel: "Onboarding",
+			windowLabel: "Window 1234",
+			renamedThisSession: true,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "你好",
+			namingPromptTurns: 1,
+		}),
+		true,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "manual-locked",
+			windowMode: "manual-locked",
+			sessionLabel: "A",
+			windowLabel: "B",
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "hi",
+			namingPromptTurns: 1,
+		}),
+		true,
+	);
+	assert.match(
+		buildCompletedNamingInstructions(),
+		/Automatic naming for this conversation is complete/,
+	);
 });
 
 test("detectRexCreateCommand matches rex new / window new without false positives", () => {
