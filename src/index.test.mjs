@@ -14,6 +14,7 @@ import {
 	extractRenameEvidenceFromMessages,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
+	isRexRandomSessionLabel,
 	isShortGreeting,
 	loadStore,
 	needsRexAutoNaming,
@@ -49,8 +50,17 @@ test("placeholder detectors classify session and window placeholders", () => {
 	assert.equal(isBuiltinPlaceholder("Onboarding"), true);
 	assert.equal(isBuiltinPlaceholder("Session 1"), true);
 	assert.equal(isBuiltinPlaceholder("Untitled"), true);
-	assert.equal(isBuiltinPlaceholder("floral-ember"), false);
+	assert.equal(isBuiltinPlaceholder("floral-ember"), true);
+	assert.equal(isBuiltinPlaceholder("drifting-meadow"), true);
+	assert.equal(isBuiltinPlaceholder("quiet-meadow"), true);
+	assert.equal(isBuiltinPlaceholder("drifting-meadow-2"), true);
+	assert.equal(isRexRandomSessionLabel("amber-atoll"), true);
+	assert.equal(isRexRandomSessionLabel("wispy-vale"), true);
+	assert.equal(isRexRandomSessionLabel("sglang-forge"), false);
+	assert.equal(isRexRandomSessionLabel("pr-review"), false);
+	assert.equal(isRexRandomSessionLabel("fix-login"), false);
 	assert.equal(isBuiltinPlaceholder("sglang-forge"), false);
+	assert.equal(isBuiltinPlaceholder("pr-review"), false);
 
 	assert.equal(isBuiltinWindowPlaceholder(""), true);
 	assert.equal(isBuiltinWindowPlaceholder("Window 264dc4ae"), true);
@@ -106,8 +116,12 @@ test("resolveOwnership & resolveTargetOwnership track session and window indepen
 
 	try {
 		assert.equal(
-			resolveOwnership({ sessionId, label: "floral-ember" }, storePath, "local"),
+			resolveOwnership({ sessionId, label: "sglang-forge" }, storePath, "local"),
 			"inspect-first",
+		);
+		assert.equal(
+			resolveOwnership({ sessionId, label: "floral-ember" }, storePath, "local"),
+			"auto-managed",
 		);
 		assert.equal(
 			resolveOwnership({ sessionId, label: "Onboarding" }, storePath, "local"),
@@ -719,6 +733,36 @@ test("isShortGreeting, shouldMarkNamingDone, and buildCompletedNamingInstruction
 			windowChanged: false,
 			lastUserPrompt: "你好",
 			namingPromptTurns: 1,
+		}),
+		true,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "auto-managed",
+			windowMode: "auto-managed",
+			sessionLabel: "drifting-meadow",
+			windowLabel: "Window 1234",
+			windowBlockCount: 1,
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "帮我清理 Ghostty 残留",
+			namingPromptTurns: 1,
+		}),
+		false,
+	);
+	assert.equal(
+		shouldMarkNamingDone({
+			sessionMode: "auto-managed",
+			windowMode: "auto-managed",
+			sessionLabel: "drifting-meadow",
+			windowLabel: "Window 1234",
+			windowBlockCount: 1,
+			renamedThisSession: false,
+			sessionChanged: false,
+			windowChanged: false,
+			lastUserPrompt: "继续",
+			namingPromptTurns: 2,
 		}),
 		true,
 	);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3
+
+- Recognized Rex server's built-in random session labels (`<adjective>-<noun>` from the exact 36-adjective × 48-noun word list, e.g. `drifting-meadow`, `floral-ember`, `quiet-meadow`, plus optional numeric collision suffix) via `isRexRandomSessionLabel` inside `isBuiltinPlaceholder`.
+- Fresh Rex sessions now resolve directly to `auto-managed` instead of `inspect-first`, keep the turn-2 retry window open in `shouldMarkNamingDone` if turn 1 misses renaming, and avoid false manual-locking when a session label is cleared back to its default random name.
+
 ## 0.4.2
 
 - Added explicit `auto-managed (unlocked)` action guidance in `buildNamingInstructions` for sessions (and multi-pane tabs) so agents actively compare the current auto-managed label against all working tabs/panes and call `rex_rename` on turn 1 whenever it is outdated or too narrow, even in single-pane tabs.
