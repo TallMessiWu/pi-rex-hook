@@ -420,11 +420,26 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 	assert.match(autoPrompt, /Tab `Window 36b4bb90` \(current tab\):/);
 	assert.doesNotMatch(autoPrompt, /Other named tabs/);
 	assert.match(autoPrompt, /2 panes\)/);
+	assert.match(autoPrompt, /Session is auto-managed \(unlocked\)/);
+	assert.match(autoPrompt, /actively call `rex_rename` with a new `sessionLabel`/);
+	assert.match(autoPrompt, /Current tab is auto-managed \(unlocked\)/);
 	assert.match(autoPrompt, /this tab has multiple panes — synthesize/);
 	assert.match(autoPrompt, /rex_rename/);
 	assert.match(autoPrompt, /`PR检视`/);
 	assert.doesNotMatch(autoPrompt, /4-10 characters/);
 	assert.doesNotMatch(autoPrompt, /PR检视意见/);
+
+	const singlePaneAutoPrompt = buildNamingInstructions(
+		{
+			...multiTabInspect,
+			currentWindow: multiTabInspect.windows[0],
+		},
+		"auto-managed",
+		"auto-managed",
+	);
+	assert.match(singlePaneAutoPrompt, /Session is auto-managed \(unlocked\)/);
+	assert.doesNotMatch(singlePaneAutoPrompt, /Current tab is auto-managed \(unlocked\)/);
+	assert.match(singlePaneAutoPrompt, /this tab has only 1 pane — do NOT pass `windowLabel`/);
 
 	const sessionLockedPrompt = buildNamingInstructions(
 		multiTabInspect,
@@ -432,7 +447,9 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 		"auto-managed",
 	);
 	assert.match(sessionLockedPrompt, /Session is user-locked/);
+	assert.doesNotMatch(sessionLockedPrompt, /Session is auto-managed \(unlocked\)/);
 	assert.doesNotMatch(sessionLockedPrompt, /Session naming \(`sessionLabel`\)/);
+	assert.match(sessionLockedPrompt, /Current tab is auto-managed \(unlocked\)/);
 	assert.match(sessionLockedPrompt, /Tab naming \(`windowLabel`\)/);
 
 	const bothLockedPrompt = buildNamingInstructions(

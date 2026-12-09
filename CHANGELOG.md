@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- Added explicit `auto-managed (unlocked)` action guidance in `buildNamingInstructions` for sessions (and multi-pane tabs) so agents actively compare the current auto-managed label against all working tabs/panes and call `rex_rename` on turn 1 whenever it is outdated or too narrow, even in single-pane tabs.
+
 ## 0.4.1
 
 - Skip automatically renaming single-pane Rex tabs (`blockCount <= 1`) so Rex displays the pane's own terminal title in the tab bar; only synthesize a tab label when a tab has multiple panes (or when the user explicitly requests a tab rename).
