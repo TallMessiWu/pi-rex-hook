@@ -1,35 +1,45 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+	buildBackgroundNamingPayload,
+	buildBackgroundNamingSystemPrompt,
 	buildCompletedNamingInstructions,
 	buildNamingInstructions,
+	buildStaticNamingNotice,
+	clampReasoningForModel,
 	describePane,
 	detectRexCreateCommand,
 	enrichInspectWithBlockInfo,
+	executeBackgroundNaming,
 	extractCreateEvidenceFromMessages,
 	extractCreatedIdsFromOutput,
+	extractProjectName,
 	extractRenameEvidenceFromMessages,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
 	isRexRandomSessionLabel,
 	isShortGreeting,
+	loadNamingConfig,
 	loadStore,
 	needsRexAutoNaming,
 	normalizeTerminalTitle,
+	parseBackgroundRenameResponse,
 	parseSessionInspect,
 	performProtectedRename,
 	probePane,
 	pruneStoreEntries,
 	registerAutoManagedCreatedTargets,
+	resolveModelRef,
 	resolveOwnership,
 	resolveTargetOwnership,
 	sanitizeLabel,
 	saveStore,
 	shouldMarkNamingDone,
 	stripDefaultNamingParagraph,
+	summarizeSessionTabs,
 } from "./index.ts";
 
 test("stripDefaultNamingParagraph removes Rex default naming paragraph", () => {
@@ -429,9 +439,9 @@ test("buildNamingInstructions adapts to multi-tab, multi-pane, and lock states",
 
 	const autoPrompt = buildNamingInstructions(multiTabInspect, "auto-managed", "auto-managed");
 	assert.match(autoPrompt, /2 tabs/);
-	assert.match(autoPrompt, /Session layout/);
-	assert.match(autoPrompt, /Tab `PR44363检视`:/);
-	assert.match(autoPrompt, /Tab `Window 36b4bb90` \(current tab\):/);
+	assert.match(autoPrompt, /Session layout in left-to-right tab order/);
+	assert.match(autoPrompt, /Tab 1 `PR44363检视`:/);
+	assert.match(autoPrompt, /Tab 2 `Window 36b4bb90` \(current tab\):/);
 	assert.doesNotMatch(autoPrompt, /Other named tabs/);
 	assert.match(autoPrompt, /2 panes\)/);
 	assert.match(autoPrompt, /Session is auto-managed \(unlocked\)/);
@@ -618,10 +628,12 @@ test("buildNamingInstructions renders the enriched session layout", async () => 
 	const text = buildNamingInstructions(enriched, "auto-managed", "auto-managed");
 	assert.match(text, /3 tabs/);
 	assert.match(text, /1 pane\)/);
-	assert.match(text, /Tab `pi\u81ea\u52a8\u5316` \(current tab\):\n {2}- this conversation \(you\)/);
-	assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
+	assert.match(text, /Tab 1 `pi\u81ea\u52a8\u5316` \(current tab\):\n {2}- this conversation \(you\)/);
+	assert.match(text, /Tab 2 `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
 	assert.match(text, /idle shell \(zsh, in Codes\)/);
-	assert.match(text, /call `rex_rename` with `sessionLabel`/);
+	assert.match(text, /call `rex_rename` with a new `sessionLabel`/);
+	assert.match(text, /4-level priority/);
+	assert.match(text, /anchor the leftmost 2 working tabs/);
 	assert.match(text, /do NOT pass `windowLabel` automatically/);
 	assert.doesNotMatch(text, /Current tab is untracked/);
 
@@ -915,6 +927,459 @@ test("registerAutoManagedCreatedTargets registers new sessions/tabs as auto-mana
 			),
 			"auto-managed",
 		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("probePane captures title and cwd/isHome together and extractProjectName filters generic dirs", async () => {
+	const fake = makeFakeRex({
+		"block:proj": {
+			title: { title: "π - 排查OOM - sglang-forge" },
+			process: {
+				home: "/Users/x",
+				foreground: { name: "node", argv0: "pi", cwd: "/Users/x/Codes/sglang-forge" },
+			},
+		},
+		"block:home": {
+			title: { title: "π - 聊天" },
+			process: {
+				home: "/Users/x",
+				foreground: { name: "node", argv0: "pi", cwd: "/Users/x/" },
+			},
+		},
+		"block:generic": {
+			title: { title: "π - 杂项" },
+			process: {
+				home: "/Users/x",
+				foreground: { name: "node", argv0: "pi", cwd: "/Users/x/Codes" },
+			},
+		},
+	});
+
+	const proj = await probePane("block:proj", fake);
+	assert.equal(proj.title, "π - 排查OOM - sglang-forge");
+	assert.equal(proj.cwd, "sglang-forge");
+	assert.equal(proj.isHome, undefined);
+	assert.equal(extractProjectName(proj), "sglang-forge");
+
+	const homePane = await probePane("block:home", fake);
+	assert.equal(homePane.isHome, true);
+	assert.equal(extractProjectName(homePane), null);
+
+	const genericPane = await probePane("block:generic", fake);
+	assert.equal(genericPane.cwd, "Codes");
+	assert.equal(extractProjectName(genericPane), null);
+});
+
+test("enrichInspectWithBlockInfo uses tab-fair probing so earlier multi-pane tabs never starve later tabs", async () => {
+	const table = {};
+	const windows = [];
+
+	// Tabs 1-2: 10 panes each (20 panes total — would have exhausted legacy 16-pane budget!).
+	for (let t = 1; t <= 2; t++) {
+		const blockIds = [];
+		const blocks = [];
+		for (let p = 1; p <= 10; p++) {
+			const id = `block:t${t}p${p}`;
+			blockIds.push(id);
+			blocks.push({ blockId: id, label: "shell" });
+			table[id] = {
+				title: { title: `Task T${t} P${p}` },
+				process: {
+					home: "/Users/x",
+					foreground: { name: "node", argv0: "pi", cwd: `/Users/x/Codes/repo-${t}` },
+				},
+			};
+		}
+		windows.push({
+			windowId: `window:w${t}`,
+			label: `Window t${t}`,
+			focusedBlockId: `block:t${t}p7`,
+			blockIds,
+			blocks,
+			blockCount: blockIds.length,
+		});
+	}
+
+	// Tab 3: default-named 2-pane tab whose focused pane is an idle shell -> should fallback-probe second pane.
+	table["block:t3p1"] = {
+		title: { title: "" },
+		process: { home: "/Users/x", foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+	};
+	table["block:t3p2"] = {
+		title: { title: "Active worker in tab 3" },
+		process: { home: "/Users/x", foreground: { name: "node", argv0: "pi", cwd: "/Users/x/Codes/worker3" } },
+	};
+	windows.push({
+		windowId: "window:w3",
+		label: "Window t3",
+		focusedBlockId: "block:t3p1",
+		blockIds: ["block:t3p1", "block:t3p2"],
+		blocks: [
+			{ blockId: "block:t3p1", label: "shell" },
+			{ blockId: "block:t3p2", label: "shell" },
+		],
+		blockCount: 2,
+	});
+
+	// Tabs 4-13: 10 single-pane tabs (Tab 13 is current).
+	for (let t = 4; t <= 13; t++) {
+		const id = `block:t${t}p1`;
+		table[id] = {
+			title: { title: `Topic ${t}` },
+			process: {
+				home: "/Users/x",
+				foreground: { name: "node", argv0: "pi", cwd: `/Users/x/Codes/proj-${t}` },
+			},
+		};
+		windows.push({
+			windowId: `window:w${t}`,
+			label: `Window t${t}`,
+			focusedBlockId: id,
+			blockIds: [id],
+			blocks: [{ blockId: id, label: "shell" }],
+			blockCount: 1,
+		});
+	}
+
+	const calls = [];
+	const inspect = {
+		sessionId: "session:big",
+		sessionLabel: "floral-ember",
+		windows,
+		currentWindow: windows[12],
+	};
+
+	const enriched = await enrichInspectWithBlockInfo(inspect, makeFakeRex(table, calls), {
+		currentBlockId: "block:t13p1",
+		currentCwd: "/Users/x/Codes/proj-13",
+		currentHome: "/Users/x",
+	});
+
+	// Tab 1 probed its focused block (p7) only; other 9 panes skipped.
+	assert.equal(enriched.windows[0].blocks[6].info?.title, "Task T1 P7");
+	assert.equal(enriched.windows[0].blocks[0].skipped, true);
+
+	// Tab 3 fell back from idle focused pane (p1) to active pane (p2).
+	assert.equal(enriched.windows[2].blocks[1].info?.title, "Active worker in tab 3");
+
+	// All later tabs 4..12 were probed (not starved!).
+	for (let idx = 3; idx <= 11; idx++) {
+		assert.equal(enriched.windows[idx].blocks[0].info?.title, `Topic ${idx + 1}`);
+	}
+
+	// Current tab (Tab 13) was NOT probed via rex, yet has cwd from currentCwd.
+	assert.equal(calls.some((a) => a.includes("block:t13p1")), false);
+	assert.equal(enriched.windows[12].blocks[0].isSelf, true);
+	assert.equal(enriched.windows[12].blocks[0].info?.cwd, "proj-13");
+});
+
+test("summarizeSessionTabs preserves left-to-right order and computes >=75% dominant project", () => {
+	// 12 tabs in sglang-forge + 3 unrelated tabs + 2 idle shells -> 12/15 = 80% dominant project!
+	const windows = [];
+	for (let i = 1; i <= 15; i++) {
+		const isDominant = i <= 12;
+		windows.push({
+			windowId: `window:w${i}`,
+			label: `Window ${i}`,
+			blockIds: [`block:b${i}`],
+			blocks: [
+				{
+					blockId: `block:b${i}`,
+					label: "shell",
+					...(i === 15 ? { isSelf: true } : {}),
+					info: {
+						probed: true,
+						title: isDominant ? `sglang task ${i}` : `other task ${i}`,
+						cwd: isDominant ? "sglang-forge" : `other-repo-${i}`,
+					},
+				},
+			],
+			blockCount: 1,
+		});
+	}
+	for (let i = 16; i <= 17; i++) {
+		windows.push({
+			windowId: `window:w${i}`,
+			label: `Window ${i}`,
+			blockIds: [`block:b${i}`],
+			blocks: [
+				{
+					blockId: `block:b${i}`,
+					label: "shell",
+					info: { probed: true, program: "zsh", cwd: "Codes", isShell: true },
+				},
+			],
+			blockCount: 1,
+		});
+	}
+
+	const overview = summarizeSessionTabs({
+		sessionId: "session:s1",
+		sessionLabel: "x",
+		windows,
+		currentWindow: windows[14],
+	});
+
+	assert.equal(overview.totalTabs, 17);
+	assert.equal(overview.workingTabs.length, 15);
+	assert.equal(overview.idleTabCount, 2);
+	assert.deepEqual(
+		overview.workingTabs.map((t) => t.index),
+		Array.from({ length: 15 }, (_, i) => i + 1),
+	);
+	assert.equal(overview.workingTabs[14].isCurrent, true);
+	assert.deepEqual(overview.dominantProject, {
+		name: "sglang-forge",
+		count: 12,
+		total: 15,
+	});
+
+	// 2/3 same project (66.7% < 75%) -> NOT dominant.
+	const mixedOverview = summarizeSessionTabs({
+		sessionId: "session:s2",
+		sessionLabel: "x",
+		windows: [windows[0], windows[1], windows[12]],
+		currentWindow: windows[12],
+	});
+	assert.equal(mixedOverview.dominantProject, null);
+});
+
+test("buildBackgroundNamingPayload scales to 45 tabs while preserving leftmost anchors, current tab, and full project stats", () => {
+	const windows = [];
+	for (let i = 1; i <= 45; i++) {
+		windows.push({
+			windowId: `window:w${i}`,
+			label: `Window ${i}`,
+			blockIds: [`block:b${i}`],
+			blocks: [
+				{
+					blockId: `block:b${i}`,
+					label: "shell",
+					...(i === 25 ? { isSelf: true } : {}),
+					info: {
+						probed: true,
+						title: `Topic ${i}`,
+						cwd: i <= 35 ? "sglang-forge" : `misc-${i}`,
+					},
+				},
+			],
+			blockCount: 1,
+		});
+	}
+
+	const payload = buildBackgroundNamingPayload({
+		userMessage: "排查第 25 个 tab 的问题",
+		inspect: {
+			sessionId: "session:45",
+			sessionLabel: "floral-ember",
+			windows,
+			currentWindow: windows[24], // Tab 25 in the middle!
+		},
+		sessionMode: "auto-managed",
+		windowMode: "auto-managed",
+	});
+
+	assert.equal(payload.overview.totalTabs, 45);
+	assert.equal(payload.overview.workingTabCount, 45);
+	// 35 / 45 = 77.8% >= 75% -> dominant project computed across ALL 45 tabs!
+	assert.equal(payload.overview.dominantProject, "sglang-forge");
+	assert.equal(payload.overview.omittedMiddleTabs, 24);
+	// Kept: head 15 (1..15) + middle current (25) + tail 5 (41..45) = 21 tabs.
+	assert.equal(payload.workingTabs.length, 21);
+	assert.equal(payload.workingTabs[0].index, 1);
+	assert.equal(payload.workingTabs[14].index, 15);
+	assert.equal(payload.workingTabs[15].index, 25);
+	assert.equal(payload.workingTabs[15].current, true);
+	assert.equal(payload.workingTabs[20].index, 45);
+	// Single-pane tab must NOT request window rename.
+	assert.equal(payload.window.rename, false);
+	assert.equal(payload.currentTabPanes, undefined);
+
+	const sysPrompt = buildBackgroundNamingSystemPrompt();
+	assert.match(sysPrompt, /LEFTMOST 2 working tabs/);
+	assert.match(sysPrompt, /WITHOUT any count number/);
+	assert.match(sysPrompt, /dominantProject/);
+	assert.match(sysPrompt, /Anti-drift/);
+});
+
+test("parseBackgroundRenameResponse parses clean JSON, fenced JSON, null values, and caps length", () => {
+	assert.deepEqual(
+		parseBackgroundRenameResponse('{"sessionLabel": "Clash、字体等", "windowLabel": null}'),
+		{ sessionLabel: "Clash、字体等", windowLabel: null },
+	);
+	assert.deepEqual(
+		parseBackgroundRenameResponse('```json\n{"sessionLabel": "`PR检视`", "windowLabel": "PR44363"}\n```'),
+		{ sessionLabel: "PR检视", windowLabel: "PR44363" },
+	);
+	assert.deepEqual(
+		parseBackgroundRenameResponse('Sure! {"sessionLabel": null, "windowLabel": null}'),
+		{ sessionLabel: null, windowLabel: null },
+	);
+	const longRes = parseBackgroundRenameResponse(
+		JSON.stringify({ sessionLabel: "a".repeat(120), windowLabel: "" }),
+	);
+	assert.equal(longRes?.sessionLabel?.length, 60);
+	assert.equal(longRes?.windowLabel, null);
+	assert.equal(parseBackgroundRenameResponse("not json at all"), null);
+});
+
+test("loadNamingConfig inherits from archimedes.sessionName and resolves/clamps models", () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "pi-rex-hook-cfg-"));
+	const settingsPath = path.join(dir, "settings.json");
+
+	try {
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				"archimedes.sessionName": {
+					model: "google-ai-ultra/gemini-2.5-flash",
+					reasoning: "low",
+				},
+			}),
+			"utf8",
+		);
+		const inherited = loadNamingConfig(undefined, settingsPath);
+		assert.deepEqual(inherited, {
+			autoRename: true,
+			model: "google-ai-ultra/gemini-2.5-flash",
+			reasoning: "low",
+		});
+
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				"archimedes.sessionName": { model: "google/flash", reasoning: "low" },
+				"pi-rex-hook": { autoRename: false, model: "openai/gpt-5-mini", reasoning: "off" },
+			}),
+			"utf8",
+		);
+		const overridden = loadNamingConfig(undefined, settingsPath);
+		assert.deepEqual(overridden, {
+			autoRename: false,
+			model: "openai/gpt-5-mini",
+			reasoning: "off",
+		});
+
+		const models = [
+			{ provider: "google", id: "gemini-2.5-flash", reasoning: true, thinkingLevelMap: { minimal: null } },
+			{ provider: "openai", id: "gpt-4o-mini", reasoning: false },
+		];
+		assert.equal(resolveModelRef("gemini-2.5-flash:high", models)?.id, "gemini-2.5-flash");
+		assert.equal(resolveModelRef("openai/gpt-4o-mini", models)?.provider, "openai");
+		assert.equal(clampReasoningForModel(models[0], "minimal"), "low");
+		assert.equal(clampReasoningForModel(models[1], "minimal"), "off");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("executeBackgroundNaming renames asynchronously, enforces single-pane and race-lock protection", async () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "pi-rex-hook-bg-"));
+	const storePath = path.join(dir, "rex-session-labels.json");
+
+	try {
+		// 1) Single-pane tab: even if model returns a windowLabel, code MUST NOT rename single-pane tab.
+		let sessionLabel = "floral-ember";
+		let windowLabel = "Window 1111";
+		const rexCalls = [];
+		const model = { provider: "test", id: "mini", reasoning: false };
+		const makeRegistry = (responseText, onBeforeResolve) => ({
+			getAll: () => [model],
+			hasConfiguredAuth: () => true,
+			streamSimple: () => ({
+				result: async () => {
+					if (onBeforeResolve) await onBeforeResolve();
+					return { stopReason: "stop", content: [{ type: "text", text: responseText }] };
+				},
+			}),
+		});
+
+		const makeInspect = (blockCount = 1) => async () => {
+			const blocks = Array.from({ length: blockCount }, (_, i) => ({
+				blockId: `block:b${i + 1}`,
+				label: "shell",
+			}));
+			const win = {
+				windowId: "window:w1",
+				label: windowLabel,
+				blockIds: blocks.map((b) => b.blockId),
+				blocks,
+				blockCount,
+			};
+			return { sessionId: "session:s1", sessionLabel, windows: [win], currentWindow: win };
+		};
+
+		const execRex = async (args) => {
+			rexCalls.push(args);
+			if (args[0] === "session" && args[1] === "rename") {
+				sessionLabel = args[3];
+				return "";
+			}
+			if (args[0] === "window" && args[1] === "rename") {
+				windowLabel = args[3];
+				return "";
+			}
+			return null;
+		};
+
+		const r1 = await executeBackgroundNaming(
+			{ userMessage: "帮我排查登录跳转问题", currentBlockId: "block:b1" },
+			{
+				inspect: makeInspect(1),
+				execRex,
+				modelRegistry: makeRegistry('{"sessionLabel": "排查登录跳转", "windowLabel": "不应改单pane"}'),
+				currentModel: model,
+				storePath,
+				server: "local",
+			},
+		);
+		assert.equal(r1.status, "renamed");
+		assert.equal(sessionLabel, "排查登录跳转");
+		assert.equal(windowLabel, "Window 1111"); // Single-pane tab preserved!
+		assert.equal(loadStore(storePath)["session:s1"]?.autoLabel, "排查登录跳转");
+
+		// 2) Race condition: user manually renames session in Rex UI while model request is in flight!
+		const r2 = await executeBackgroundNaming(
+			{ userMessage: "再看个别的问题", currentBlockId: "block:b1" },
+			{
+				inspect: makeInspect(1),
+				execRex,
+				modelRegistry: makeRegistry('{"sessionLabel": "不应覆盖用户名", "windowLabel": null}', () => {
+					// Simulate user manually renaming session mid-flight.
+					sessionLabel = "我的固定工作区";
+				}),
+				currentModel: model,
+				storePath,
+				server: "local",
+			},
+		);
+		assert.equal(r2.status, "unchanged");
+		assert.equal(r2.outcome?.sessionSkippedLocked, true);
+		assert.equal(sessionLabel, "我的固定工作区");
+		assert.equal(loadStore(storePath)["session:s1"]?.locked, true);
+
+		// 3) Multi-pane tab when session is locked: still renames the multi-pane tab, never touches locked session.
+		const r3 = await executeBackgroundNaming(
+			{ userMessage: "并行看 PR 44363 和 44364", currentBlockId: "block:b1" },
+			{
+				inspect: makeInspect(2),
+				execRex,
+				modelRegistry: makeRegistry('{"sessionLabel": "非法覆盖", "windowLabel": "PR检视"}'),
+				currentModel: model,
+				storePath,
+				server: "local",
+			},
+		);
+		assert.equal(r3.status, "renamed");
+		assert.equal(sessionLabel, "我的固定工作区");
+		assert.equal(windowLabel, "PR检视");
+
+		// 4) Static notice stays cache-friendly and forbids automatic main-model rex_rename calls.
+		const notice = buildStaticNamingNotice();
+		assert.match(notice, /handled asynchronously in the background/);
+		assert.match(notice, /Do NOT call `rex_rename` automatically/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -5,17 +5,23 @@
 ## 特性
 
 - **原生接通 Rex 上下文**：检测到 `REX_BLOCK` 时自动调用 `rex __internal session-start --agent pi`，通过 Pi 1.8+ 的结构化 `systemPromptOptions.sections.rex` 注入（状态未变化时不破坏 Prompt Cache）；在 Ghostty / 系统终端等非 Rex 环境中完全静默、零开销。
+- **后台异步小模型自动命名 + 全程静态提示词（零首轮往返、零 Prompt Cache 失效）**：
+  - 自动命名不再占用主模型对话轮次，也不再往首轮系统提示词塞入动态布局；`<rex>` 系统提示词段从第 1 轮起全程完全静态，保证 Prompt Cache 从头命中。
+  - 首条实质消息在 `input` 阶段于后台异步探测布局并调用轻量模型（默认自动继承 `settings.json` 中 `archimedes.sessionName` 的 `model`/`reasoning` 配置，也可在 `"pi-rex-hook"` 下单独配置 `{ autoRename, model, reasoning }`，缺省回退当前模型 + `minimal` reasoning），静默完成 Rex 侧边栏与多 Pane Tab 重命名。
+  - 写入前再次实时检测 Rex 状态，即使在后台请求飞行期间你手动改了名也会自动上锁、绝不覆盖；执行 `rex_rename` / `/rex-name` / `/rex-tab-name` / `/rex-lock` 时立即中止在途后台任务。
+- **可扩展的 4 级多 Tab 命名与按 Tab 公平探测（支持 1～50+ Tab）**：
+  - **按 Tab 公平探测**：当前多 Pane Tab 独立探测最多 16 个分屏；其他每个 Tab 仅探测 1 个代表 Pane（优先 `focused_block_id`，并发限流），避免前面的多分屏 Tab 挤占预算导致后面的 Tab 失明，并同时保留终端标题与 `cwd` 项目信息。
+  - **严格保留从左到右 Tab 顺序 + 4 级命名优先级**：
+    1. **共同任务主题**：多 Tab 做同类子任务 → 提炼共同主题（如 `PR44363检视` + `PR44364检视` → `PR检视`）；
+    2. **共同 / 主导项目（≥75%）**：不同任务但 ≥75% 工作 Tab 位于同一项目/仓库（自动排除 `~` 及 `Codes` 等通用容器目录）→ 直接使用项目名（如 `sglang-forge`）；
+    3. **2 个跨项目无关 Tab**：拼接两个简短主题（如 `Clash与字体`）；
+    4. **3 个及以上跨项目无关 Tab（6、15、30+ Tab）**：按从左到右顺序锚定最左前 2 个工作 Tab + `等` / `-etc`（不带数字，如 `Clash、字体等`、`clash-font-etc`），配合防抖机制避免后续继续开新 Tab 时来回改名漂移。
+  - **单 Pane Tab 穿透**：单 Pane Tab 不自动改 Tab 名，直接让 Rex 显示该 Pane 自身的终端标题（如 `session-name` 插件写入的标题）。
 - **专用 `rex_rename` 工具 + 代码级防覆盖**：
-  - 扩展内置轻量 `rex_rename` 工具（支持单次调用同时设置 `sessionLabel` 和 `windowLabel`），改名同时**即时落盘记账**，彻底兼容 `antigravity-acp` 等原生工具 provider 以及多 Tab 并发场景。
-  - 同时保留 `tool_result`（兼容 `bash` / `codemode`）和 `agent_end` 兜底对账。
-  - 工具层带有**硬拦截**：对已锁定的 Session 或 Tab，除非显式传入 `userRequested: true`，代码直接拒绝覆盖；当你通过自然语言明确要求改名时，模型传入 `userRequested: true` 完成改名并**默认自动上锁**（可用 `lock: false` 或 `/rex-unlock` 恢复自动管理）。
-- **Session + Tab 两层对称自动命名与向上泛化**：
-  - **独立追踪与锁定**：Session（侧边栏）与 Tab / Window（标签页）分别记录状态。任意一层只要被你在 Rex UI、CLI、自然语言要求改名或 `/rex-name`、`/rex-tab-name`、`/rex-lock` 手动改过名，就会独立上锁，**绝不自动覆盖**，另一层仍可正常自动管理。
-  - **多 Tab 向上泛化**：当同一自动管理的 Session 下多个 Tab 处理同类子任务时（例如 Tab 1 看 `PR 44363`、Tab 2 看 `PR 44364`），两个 Tab 分别保持各自具体名（如 `PR44363检视`、`PR44364检视`），外层 Session 自动向上泛化为共同主题（如 `PR检视`）。
-  - **多 Split 向上泛化**：同一自动管理的 Tab 内若有多个分屏（block）并行处理同类子任务，Tab 名同样会向上泛化。
-  - **首次观察（`inspect-first`）**：未记录过的非空名称交给模型判断——若是 Rex 自动生成的无意义随机词（如 `floral-ember`、`Onboarding`）则自动命名；若已是明确的项目名或中文自定义名则保留不动。内置默认占位名（如 `Window 264dc4ae`）直接进入自动管理。
-- **Session → Tab → Pane 全局布局感知 + 一次命名零开销**：仅在当前会话尚未完成一次命名决策前探测并注入当前 Session 下每个 Tab 及其所有 Pane（Rex block）的终端标题或前台进程（当前 Pane 标注为 `this conversation (you)`）。仅在多 Pane 分屏时综合命名 Tab，单 Pane Tab 不自动改 Tab 名（直接让 Rex 显示该 Pane 自身的终端标题）；Session 名综合其下所有 Tab（默认名的 Tab 则看其 Pane 标题）命名。命名完成（或无需自动命名）后后续轮次不再探测其他 Pane，仅保留静态短提示，保证 Prompt Cache 命中（用户口头明确要求改名时仍可通过 `rex_rename` 执行）。
-- **跟随对话语言**：简洁优先、按需可长——中文对话起简短清晰的中文/中英混排标签（如 `PR检视`、`排查PDF乱码`、`PR44363检视`），避免塞入“批量/并行/调度”等冗余修饰词；英文对话使用小写短横线标签（如 `pr-review`、`fix-login-redirect`）。
+  - 当你通过自然语言明确要求改名时，模型调用 `rex_rename(..., userRequested: true)` 即时改名并**默认自动上锁**（可用 `lock: false` 或 `/rex-unlock` 恢复自动管理）。
+  - 工具层带有**硬拦截**：对已锁定的 Session 或 Tab，除非显式传入 `userRequested: true`，代码直接拒绝覆盖；同时保留 `tool_result`（兼容 `bash` / `codemode`）和 `agent_end` 兜底对账。
+- **Session + Tab 两层独立锁定**：Session（侧边栏）与 Tab / Window（标签页）分别记录状态。任意一层只要被你在 Rex UI、CLI、自然语言要求改名或 `/rex-name`、`/rex-tab-name`、`/rex-lock` 手动改过名，就会独立上锁，**绝不自动覆盖**，另一层仍可正常自动管理。未记录过的非空名称在 `inspect-first` 下若已是明确项目名或中文自定义名，同样保留不动。
+- **跟随对话语言**：简洁优先——中文对话起简短清晰的中文/中英混排标签（避免“批量/并行/多个/调度/处理/意见”等填充词）；英文对话使用小写短横线标签（如 `pr-review`、`fix-login-redirect`）。
 - **自动回收已关闭 Session 与 Tab**：每次 `session_start` 后台对照 `rex session ls --json` 与当前 session 的 window 列表，清理当前 Rex server 已关闭的 session 和 tab 记录（不影响其他远程 server 记录），并附带 90 天过期兜底。
 
 ## 安装（多机一键同步）

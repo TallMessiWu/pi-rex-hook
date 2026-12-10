@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+- **Background async auto-naming (zero TTFT / zero Prompt Cache bust)**: moved automatic Rex Session and multi-pane Tab naming out of the main model's turn into an asynchronous background model call triggered on `input` (similar to `pi-archimedes`'s `session-name`). The `<rex>` system prompt section is now 100% static from Turn 1 onward (`buildStaticNamingNotice`), eliminating both extra Turn 1 `rex_rename` tool round-trips and the Turn 1 → Turn 2 Prompt Cache invalidation.
+- **Independent naming config with `archimedes.sessionName` inheritance**: reads optional `"pi-rex-hook"` (or `"rexHook"`) `{ autoRename, model, reasoning }` from Pi settings, automatically inheriting `model` and `reasoning` from `"archimedes.sessionName"` when not explicitly overridden, and falling back to the active model with clamped `minimal` reasoning.
+- **Scalable tab-fair probing (up to 64+ tabs)**: replaced the flat 16-pane probe cap with tab-fair probing (`enrichInspectWithBlockInfo`) — up to 16 panes for the current multi-pane tab and 1 representative pane per other tab (preferring `focused_block_id`, with 1 idle-shell fallback for default-named multi-pane tabs), running with bounded concurrency (default 8). `probePane` now queries `title` and `process` in parallel so `cwd`/project context is preserved even when terminal titles are set.
+- **4-level multi-tab naming priority + anti-drift**:
+  1. Shared task theme across working tabs (`PR检视`);
+  2. Shared or dominant project/repository (`>=75%` of working tabs, excluding home & generic container dirs like `Codes`) → project name (`sglang-forge`);
+  3. 2 unrelated working tabs across projects → join both (`Clash与字体`);
+  4. 3+ unrelated working tabs across projects → anchor the leftmost 2 working tabs in strict left-to-right order + `等` / `-etc` without count numbers (`Clash、字体等`, `clash-font-etc`), keeping the existing label unchanged when already accurate.
+- **Large-session payload compression**: `summarizeSessionTabs` and `buildBackgroundNamingPayload` preserve exact left-to-right tab order and full project distribution across all tabs, compressing >30 working tabs to leftmost 15 + current + last 5 while keeping full project stats.
+- Explicit natural-language rename requests still work via `rex_rename(..., userRequested: true)` (which aborts any in-flight background naming); `/rex-unlock` re-enables background naming on the next prompt; race-safe re-inspection in `performProtectedRename` prevents overwriting manual UI renames made while a background request is in flight.
+
 ## 0.4.3
 
 - Recognized Rex server's built-in random session labels (`<adjective>-<noun>` from the exact 36-adjective × 48-noun word list, e.g. `drifting-meadow`, `floral-ember`, `quiet-meadow`, plus optional numeric collision suffix) via `isRexRandomSessionLabel` inside `isBuiltinPlaceholder`.
