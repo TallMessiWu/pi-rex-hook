@@ -7,7 +7,7 @@
 - **原生接通 Rex 上下文**：检测到 `REX_BLOCK` 时自动调用 `rex __internal session-start --agent pi`，通过 Pi 1.8+ 的结构化 `systemPromptOptions.sections.rex` 注入（状态未变化时不破坏 Prompt Cache）；在 Ghostty / 系统终端等非 Rex 环境中完全静默、零开销。
 - **后台异步小模型自动命名 + 全程静态提示词（零首轮往返、零 Prompt Cache 失效）**：
   - 自动命名不再占用主模型对话轮次，也不再往首轮系统提示词塞入动态布局；`<rex>` 系统提示词段从第 1 轮起全程完全静态，保证 Prompt Cache 从头命中。
-  - 首条实质消息在 `input` 阶段于后台异步探测布局并调用轻量模型（默认自动继承 `settings.json` 中 `archimedes.sessionName` 的 `model`/`reasoning` 配置，也可在 `"pi-rex-hook"` 下单独配置 `{ autoRename, model, reasoning }`，缺省回退当前模型 + `minimal` reasoning），静默完成 Rex 侧边栏与多 Pane Tab 重命名。
+  - 首条实质消息在 `before_agent_start` 阶段于后台异步探测布局并调用轻量模型（兼容 `/skill:...` 与自定义 prompt 模板展开，并将用户附加参数置顶、保留技能正文语境；默认自动继承 `settings.json` 中 `archimedes.sessionName` 的 `model`/`reasoning` 配置，也可在 `"pi-rex-hook"` 下单独配置 `{ autoRename, model, reasoning }`，缺省回退当前模型 + `minimal` reasoning），静默完成 Rex 侧边栏与多 Pane Tab 重命名。
   - 写入前再次实时检测 Rex 状态，即使在后台请求飞行期间你手动改了名也会自动上锁、绝不覆盖；执行 `rex_rename` / `/rex-name` / `/rex-tab-name` / `/rex-lock` 时立即中止在途后台任务。
 - **可扩展的 4 级多 Tab 命名与按 Tab 公平探测（支持 1～50+ Tab）**：
   - **按 Tab 公平探测**：当前多 Pane Tab 独立探测最多 16 个分屏；其他每个 Tab 仅探测 1 个代表 Pane（优先 `focused_block_id`，并发限流），避免前面的多分屏 Tab 挤占预算导致后面的 Tab 失明，并同时保留终端标题与 `cwd` 项目信息。

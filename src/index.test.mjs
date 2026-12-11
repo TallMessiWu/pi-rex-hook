@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
+import rexHookExtension, {
 	buildBackgroundNamingPayload,
 	buildBackgroundNamingSystemPrompt,
 	buildCompletedNamingInstructions,
@@ -18,6 +18,7 @@ import {
 	extractCreatedIdsFromOutput,
 	extractProjectName,
 	extractRenameEvidenceFromMessages,
+	formatUserPromptForNaming,
 	isBuiltinPlaceholder,
 	isBuiltinWindowPlaceholder,
 	isRexRandomSessionLabel,
@@ -1381,6 +1382,230 @@ test("executeBackgroundNaming renames asynchronously, enforces single-pane and r
 		assert.match(notice, /handled asynchronously in the background/);
 		assert.match(notice, /Do NOT call `rex_rename` automatically/);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("formatUserPromptForNaming extracts expanded <skill> blocks and hoists user args ahead of long bodies", () => {
+	assert.equal(formatUserPromptForNaming("  普通中文问题  "), "普通中文问题");
+	assert.equal(formatUserPromptForNaming("   "), "");
+
+	const chineseSkillOnly = [
+		'<skill name="pr-ci-watch" location="/repo/.agents/skills/pr-ci-watch/SKILL.md">',
+		"References are relative to /repo/.agents/skills/pr-ci-watch.",
+		"",
+		"# PR 检视与 CI 监控",
+		"巡检监控中的上游 PR 新检视意见与 CI 状态。",
+		"</skill>",
+	].join("\n");
+	const formattedNoArgs = formatUserPromptForNaming(chineseSkillOnly);
+	assert.equal(
+		formattedNoArgs,
+		"[skill: pr-ci-watch]\n# PR 检视与 CI 监控\n巡检监控中的上游 PR 新检视意见与 CI 状态。",
+	);
+
+	// Trailing user args must survive even when SKILL.md body is far longer than maxChars.
+	const longBody = `${"很长的技能说明正文。".repeat(120)}`;
+	const skillWithArgs = [
+		'<skill name="pr-ci-watch" location="/repo/.agents/skills/pr-ci-watch/SKILL.md">',
+		"References are relative to /repo/.agents/skills/pr-ci-watch.",
+		"",
+		"# PR 检视与 CI 监控",
+		longBody,
+		"</skill>",
+		"",
+		"帮我盯着 PR #44363 的 CI",
+	].join("\r\n");
+	const formattedWithArgs = formatUserPromptForNaming(skillWithArgs, 120);
+	assert.ok(formattedWithArgs.startsWith("[skill: pr-ci-watch] 帮我盯着 PR #44363 的 CI\n# PR 检视与 CI 监控"));
+	assert.equal(Array.from(formattedWithArgs).length, 120);
+
+	// Build payload also normalizes raw expanded skill prompt.
+	const inspect = {
+		sessionId: "session:s1",
+		sessionLabel: "amber-brook",
+		windows: [
+			{
+				windowId: "window:w1",
+				label: "Window 1",
+				blockIds: ["block:b1"],
+				blockCount: 1,
+				blocks: [{ blockId: "block:b1", label: "shell", isSelf: true, info: { probed: true, cwd: "sglang-forge" } }],
+			},
+		],
+		currentWindow: {
+			windowId: "window:w1",
+			label: "Window 1",
+			blockIds: ["block:b1"],
+			blockCount: 1,
+			blocks: [{ blockId: "block:b1", label: "shell", isSelf: true, info: { probed: true, cwd: "sglang-forge" } }],
+		},
+	};
+	const payload = buildBackgroundNamingPayload({
+		userMessage: skillWithArgs,
+		inspect,
+		sessionMode: "auto-managed",
+		windowMode: "auto-managed",
+	});
+	assert.ok(String(payload.userMessage).startsWith("[skill: pr-ci-watch] 帮我盯着 PR #44363 的 CI\n# PR 检视与 CI 监控"));
+});
+
+test("extension hooks trigger background naming on before_agent_start for expanded skills and ignore extension/custom runs", async () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "pi-rex-hook-ext-"));
+	const fakeBinDir = path.join(dir, "bin");
+	const fakeRexPath = path.join(fakeBinDir, "rex");
+	const stateFile = path.join(dir, "rex-state.json");
+	const storeDir = path.join(dir, "agent");
+	const prevEnv = {
+		REX_BLOCK: process.env.REX_BLOCK,
+		REX_BIN_DIR: process.env.REX_BIN_DIR,
+		REX_SERVER: process.env.REX_SERVER,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		FAKE_REX_STATE: process.env.FAKE_REX_STATE,
+	};
+
+	try {
+		const { mkdirSync, chmodSync, readFileSync } = await import("node:fs");
+		mkdirSync(fakeBinDir, { recursive: true });
+		mkdirSync(storeDir, { recursive: true });
+		writeFileSync(stateFile, JSON.stringify({ sessionLabel: "amber-brook", renames: [] }), "utf8");
+
+		writeFileSync(
+			fakeRexPath,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const statePath = process.env.FAKE_REX_STATE;
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (args[0] === "__internal" && args[1] === "session-start") {
+  process.stdout.write("You are in Rex.");
+} else if (args[0] === "session" && args[1] === "inspect") {
+  process.stdout.write(JSON.stringify({
+    session_id: "session:test-ext-1",
+    label: state.sessionLabel,
+    active_window_id: "window:w1",
+    windows: [{
+      window_id: "window:w1",
+      label: "Window 1",
+      focused_block_id: "block:b1",
+      layers: [{ blocks: [{ block_id: "block:b1", label: "shell" }] }],
+    }],
+  }));
+} else if (args[0] === "session" && args[1] === "rename") {
+  state.sessionLabel = args[3];
+  state.renames.push(args[3]);
+  fs.writeFileSync(statePath, JSON.stringify(state), "utf8");
+} else if (args[0] === "session" && args[1] === "ls") {
+  process.stdout.write(JSON.stringify({ sessions: [{ session_id: "session:test-ext-1" }] }));
+}
+`,
+			"utf8",
+		);
+		chmodSync(fakeRexPath, 0o755);
+
+		process.env.REX_BLOCK = "block:b1";
+		process.env.REX_BIN_DIR = fakeBinDir;
+		process.env.REX_SERVER = "local";
+		process.env.PI_CODING_AGENT_DIR = storeDir;
+		process.env.FAKE_REX_STATE = stateFile;
+
+		const handlers = new Map();
+		const fakePi = {
+			on(event, fn) {
+				handlers.set(event, fn);
+			},
+			registerTool() {},
+			registerCommand() {},
+			getSessionName: () => "",
+		};
+
+		rexHookExtension(fakePi);
+
+		const model = { provider: "test", id: "mini", reasoning: false };
+		const streamPayloads = [];
+		const fakeCtx = {
+			model,
+			modelRegistry: {
+				getAll: () => [model],
+				hasConfiguredAuth: () => true,
+				streamSimple: (_m, context) => {
+					streamPayloads.push(JSON.parse(context.messages[0].content));
+					return {
+						result: async () => ({
+							stopReason: "stop",
+							content: [{ type: "text", text: '{"sessionLabel": "PR监控", "windowLabel": null}' }],
+						}),
+					};
+				},
+			},
+		};
+
+		await handlers.get("session_start")();
+
+		// 1) Custom message (e.g. background task notification) must NOT trigger naming.
+		const customEvent = {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: { role: "custom", content: "done" },
+			systemPromptOptions: { sections: {} },
+		};
+		await handlers.get("before_agent_start")(customEvent, fakeCtx);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(streamPayloads.length, 0);
+
+		// 2) Extension-originated sendUserMessage must NOT trigger naming.
+		handlers.get("input")({ type: "input", text: "automated ping", source: "extension" }, fakeCtx);
+		await handlers.get("before_agent_start")(
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "automated ping",
+				systemPromptOptions: { sections: {} },
+			},
+			fakeCtx,
+		);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(streamPayloads.length, 0);
+
+		// 3) Interactive /skill: invocation (expanded into <skill>...</skill> by Pi) MUST trigger naming with Chinese body.
+		handlers.get("input")({ type: "input", text: "/skill:pr-ci-watch", source: "interactive" }, fakeCtx);
+		const expandedSkillPrompt = [
+			'<skill name="pr-ci-watch" location="/repo/.agents/skills/pr-ci-watch/SKILL.md">',
+			"References are relative to /repo/.agents/skills/pr-ci-watch.",
+			"",
+			"# PR 检视与 CI 监控",
+			"你是 PR 检视意见与 CI 监控助手。",
+			"</skill>",
+		].join("\n");
+		await handlers.get("before_agent_start")(
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: expandedSkillPrompt,
+				systemPromptOptions: { sections: {} },
+			},
+			fakeCtx,
+		);
+
+		// Wait briefly for async background naming to complete.
+		for (let i = 0; i < 40; i++) {
+			const cur = JSON.parse(readFileSync(stateFile, "utf8"));
+			if (cur.renames.length > 0) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+
+		assert.equal(streamPayloads.length, 1);
+		assert.equal(
+			streamPayloads[0].userMessage,
+			"[skill: pr-ci-watch]\n# PR 检视与 CI 监控\n你是 PR 检视意见与 CI 监控助手。",
+		);
+		const finalState = JSON.parse(readFileSync(stateFile, "utf8"));
+		assert.equal(finalState.sessionLabel, "PR监控");
+	} finally {
+		for (const [k, v] of Object.entries(prevEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

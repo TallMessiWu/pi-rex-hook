@@ -5,9 +5,9 @@
  * (`REX_BLOCK` is set), and manages smart two-level naming (Session + Tab/Window):
  *
  * - Runs automatic Rex Session + multi-pane Tab naming asynchronously in the background
- *   using a lightweight model request on `input` (zero TTFT impact, zero extra main-model
- *   tool-call round-trips, and a 100% static `<rex>` system prompt section for full
- *   Prompt Cache hits from Turn 1).
+ *   using a lightweight model request on `before_agent_start` (zero TTFT impact, zero extra
+ *   main-model tool-call round-trips, full support for expanded `/skill:` and prompt templates,
+ *   and a 100% static `<rex>` system prompt section for full Prompt Cache hits from Turn 1).
  * - Scales cleanly from 1 tab to 50+ tabs with tab-fair probing, left-to-right tab
  *   order preservation, code-computed dominant-project detection (>=75%), and stable
  *   left-anchored fallback (`A、B等` / `a-b-etc`) without drift.
@@ -1903,6 +1903,46 @@ export function buildBackgroundNamingSystemPrompt(): string {
 	].join("\n");
 }
 
+/**
+ * Normalize a user prompt (including Pi's expanded `<skill name="...">...</skill>` blocks)
+ * into a compact snippet for background naming.
+ * For expanded skill blocks, trailing user arguments are hoisted ahead of the skill body
+ * so explicit user context and language are never truncated by long `SKILL.md` content,
+ * while still retaining the skill's own heading/description (e.g. Chinese skill bodies
+ * invoked via an English `/skill:...` slug).
+ */
+export function formatUserPromptForNaming(
+	raw: unknown,
+	maxChars = PROMPT_INPUT_MAX_CHARS,
+): string {
+	if (typeof raw !== "string") return "";
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+
+	let formatted = trimmed;
+	if (trimmed.startsWith("<skill ") || trimmed.startsWith("<skill>")) {
+		const openEnd = trimmed.indexOf(">");
+		const closeIdx = trimmed.lastIndexOf("</skill>");
+		if (openEnd !== -1 && closeIdx > openEnd) {
+			const openTag = trimmed.slice(0, openEnd + 1);
+			const skillName = /\bname="([^"]+)"/.exec(openTag)?.[1]?.trim() ?? "";
+			const rawBody = trimmed.slice(openEnd + 1, closeIdx).trim();
+			const body = rawBody.replace(/^References are relative to [^\r\n]*\r?\n+/, "").trim();
+			const args = trimmed.slice(closeIdx + "</skill>".length).trim();
+
+			const header =
+				skillName && args
+					? `[skill: ${skillName}] ${args}`
+					: skillName
+						? `[skill: ${skillName}]`
+						: args;
+			formatted = header && body ? `${header}\n${body}` : header || body;
+		}
+	}
+
+	return Array.from(formatted).slice(0, maxChars).join("");
+}
+
 export function buildBackgroundNamingPayload(params: {
 	userMessage: string;
 	conversationName?: string;
@@ -1946,7 +1986,7 @@ export function buildBackgroundNamingPayload(params: {
 	}
 
 	const payload: Record<string, unknown> = {
-		userMessage: Array.from(params.userMessage.trim()).slice(0, PROMPT_INPUT_MAX_CHARS).join(""),
+		userMessage: formatUserPromptForNaming(params.userMessage, PROMPT_INPUT_MAX_CHARS),
 		...(params.conversationName?.trim()
 			? { conversationName: params.conversationName.trim() }
 			: {}),
@@ -2309,6 +2349,7 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 	let bgState = newBackgroundState();
+	let lastInputFromExtension = false;
 
 	function abortBackgroundNaming(markDone = false): void {
 		bgState.pending?.abort();
@@ -2535,6 +2576,7 @@ export default function (pi: ExtensionAPI) {
 		bgState.active = false;
 		bgState.pending?.abort();
 		bgState = newBackgroundState();
+		lastInputFromExtension = false;
 		turnStartSnapshot = null;
 		if (!isInRex()) return;
 		const [state, liveSessionIds] = await Promise.all([syncState(), listLiveSessionIds()]);
@@ -2552,74 +2594,94 @@ export default function (pi: ExtensionAPI) {
 		bgState.pending = undefined;
 	});
 
-	pi.on("input", (event, ctx) => {
+	pi.on("input", (event) => {
 		if (!isInRex()) return;
-		if ((event as { source?: unknown })?.source === "extension") return;
-		const text = typeof (event as { text?: unknown })?.text === "string"
-			? (event as { text: string }).text.trim()
-			: "";
-		if (!text || text.startsWith("/") || isShortGreeting(text)) return;
-		if (!bgState.active || bgState.done || bgState.pending || bgState.failures >= 3) return;
-
-		const attemptState = bgState;
-		const controller = new AbortController();
-		attemptState.pending = controller;
-
-		const convName =
-			typeof (pi as { getSessionName?: () => string | undefined }).getSessionName === "function"
-				? ((pi as { getSessionName: () => string | undefined }).getSessionName() ?? "")
-				: "";
-		const config = loadNamingConfig(pi);
-
-		// Never return/await this promise: background naming must never delay the main answer.
-		void (async () => {
-			try {
-				const result = await executeBackgroundNaming(
-					{
-						userMessage: text,
-						conversationName: convName,
-						signal: controller.signal,
-						currentBlockId: getCurrentBlockId(),
-						currentCwd: process.cwd(),
-						currentHome: os.homedir(),
-					},
-					{
-						inspect: inspectRexState,
-						execRex: runRex,
-						modelRegistry: (ctx as unknown as { modelRegistry?: BackgroundNamingModelRegistryLike })
-							?.modelRegistry,
-						currentModel: (ctx as unknown as { model?: BackgroundNamingModelLike })?.model,
-						config,
-					},
-				);
-
-				if (!attemptState.active || controller.signal.aborted) return;
-
-				if (result.status === "renamed" || result.status === "unchanged") {
-					attemptState.done = true;
-					await syncState();
-				} else if (
-					result.status === "skipped" &&
-					(result.reason === "no-eligible-target" || result.reason === "auto-rename-disabled")
-				) {
-					attemptState.done = true;
-				} else if (result.status === "error") {
-					attemptState.failures += 1;
-				}
-			} catch {
-				if (attemptState.active && !controller.signal.aborted) {
-					attemptState.failures += 1;
-				}
-			} finally {
-				if (attemptState.pending === controller) {
-					attemptState.pending = undefined;
-				}
-			}
-		})();
+		lastInputFromExtension = (event as { source?: unknown })?.source === "extension";
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		if (!isInRex()) return;
+
+		const isUserPromptEvent =
+			(event as { messageType?: unknown })?.messageType !== "custom" &&
+			typeof (event as { prompt?: unknown })?.prompt === "string";
+		const fromExtension = isUserPromptEvent ? lastInputFromExtension : false;
+		if (isUserPromptEvent) {
+			lastInputFromExtension = false;
+		}
+
+		if (
+			isUserPromptEvent &&
+			!fromExtension &&
+			bgState.active &&
+			!bgState.done &&
+			!bgState.pending &&
+			bgState.failures < 3
+		) {
+			const formattedPrompt = formatUserPromptForNaming(
+				(event as { prompt: string }).prompt,
+				PROMPT_INPUT_MAX_CHARS,
+			);
+			if (formattedPrompt && !isShortGreeting(formattedPrompt)) {
+				const attemptState = bgState;
+				const controller = new AbortController();
+				attemptState.pending = controller;
+
+				const convName =
+					typeof (pi as { getSessionName?: () => string | undefined }).getSessionName === "function"
+						? ((pi as { getSessionName: () => string | undefined }).getSessionName() ?? "")
+						: "";
+				const config = loadNamingConfig(pi);
+
+				// Never return/await this promise: background naming must never delay the main answer.
+				void (async () => {
+					try {
+						const result = await executeBackgroundNaming(
+							{
+								userMessage: formattedPrompt,
+								conversationName: convName,
+								signal: controller.signal,
+								currentBlockId: getCurrentBlockId(),
+								currentCwd: process.cwd(),
+								currentHome: os.homedir(),
+							},
+							{
+								inspect: inspectRexState,
+								execRex: runRex,
+								modelRegistry: (
+									ctx as unknown as { modelRegistry?: BackgroundNamingModelRegistryLike }
+								)?.modelRegistry,
+								currentModel: (ctx as unknown as { model?: BackgroundNamingModelLike })?.model,
+								config,
+							},
+						);
+
+						if (!attemptState.active || controller.signal.aborted) return;
+
+						if (result.status === "renamed" || result.status === "unchanged") {
+							attemptState.done = true;
+							await syncState();
+						} else if (
+							result.status === "skipped" &&
+							(result.reason === "no-eligible-target" || result.reason === "auto-rename-disabled")
+						) {
+							attemptState.done = true;
+						} else if (result.status === "error") {
+							attemptState.failures += 1;
+						}
+					} catch {
+						if (attemptState.active && !controller.signal.aborted) {
+							attemptState.failures += 1;
+						}
+					} finally {
+						if (attemptState.pending === controller) {
+							attemptState.pending = undefined;
+						}
+					}
+				})();
+			}
+		}
+
 		const baseContext = await getBaseContext();
 		if (!baseContext) return;
 

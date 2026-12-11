@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- **Expanded `/skill:` & prompt template naming**: moved background auto-naming trigger from `input` to `before_agent_start` (for `messageType === "user"` while still ignoring `source === "extension"` and `messageType === "custom"` runs), removing the `text.startsWith("/")` filter that previously blocked `/skill:...` and custom prompt template invocations.
+- **Skill prompt normalization (`formatUserPromptForNaming`)**: parses Pi's expanded `<skill name="...">...</skill>` blocks, hoists trailing user arguments ahead of the skill body so explicit user context is never truncated by long `SKILL.md` files, strips the `References are relative to ...` boilerplate line, and retains the skill body's heading/language so Chinese skills invoked via English `/skill:...` slugs produce matching Chinese session/tab labels.
+
 ## 0.5.0
 
 - **Background async auto-naming (zero TTFT / zero Prompt Cache bust)**: moved automatic Rex Session and multi-pane Tab naming out of the main model's turn into an asynchronous background model call triggered on `input` (similar to `pi-archimedes`'s `session-name`). The `<rex>` system prompt section is now 100% static from Turn 1 onward (`buildStaticNamingNotice`), eliminating both extra Turn 1 `rex_rename` tool round-trips and the Turn 1 → Turn 2 Prompt Cache invalidation.
